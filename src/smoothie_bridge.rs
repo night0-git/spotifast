@@ -1,0 +1,1227 @@
+//! Bidirectional translation and full-duplex IPC worker connecting Spotifast's
+//! `Backend` seam to `smoothied` over `crates/protocol`.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use protocol::{
+    ClientError, Command as ProtoCmd, ConnectOptions, ContextUri, DaemonClient, DaemonHandle,
+    DaemonSnapshot, DeviceId, DeviceInfo, Event as ProtoEvent, EventStream, HealthTelemetry,
+    IpcError, LibrarySyncPhase, NoticeCode, NoticeLevel, PlaybackState as ProtoPlayback,
+    PlaybackStatus, PlaylistId, PlaylistSummary, PositionAnchor, QueueSlice,
+    RepeatMode as ProtoRepeat, ResponseData, SyncState, TrackSummary, TrackUri, default_endpoint,
+};
+use tokio::sync::mpsc;
+
+use crate::api::models::{
+    Album, ArtistRef, Context, CursorPage, Device, ExternalIds, Image, LinkedTrack, Owner, Page,
+    PlayableItem, PlaybackState as UiPlaybackState, Playlist, PlaylistItem, Queue, SearchResults,
+    Track, TrackCount, User,
+};
+use crate::api::{ApiError, NetActivity, PlayRequest};
+use crate::backend::{
+    ApiRequest, ApiResponse, AuthStatus, AutostartRequest, Command, Event, LocalPlayback,
+    PLAYLIST_PAGE_SIZE, RemoteAction, Waker, autostart,
+};
+use crate::images::ArtLoader;
+use crate::paths::AppDirs;
+use crate::player::{LocalState, LocalTrack, Playback, PlayerCommand, RepeatMode};
+
+const CLIENT_NAME: &str = "spotifast";
+const QUEUE_SLICE_LIMIT: usize = 200;
+const SEARCH_LIMIT: usize = 50;
+const OAUTH_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const OAUTH_POLL_MAX_ATTEMPTS: usize = 180;
+const PLACEHOLDER_USER_ID: &str = "smoothie-user";
+
+pub(crate) struct SmoothieWorker {
+    dirs: AppDirs,
+    activity: Arc<NetActivity>,
+    event_tx: std::sync::mpsc::Sender<Event>,
+    waker: Waker,
+    session: Option<DaemonHandle>,
+    ipc_events: Option<EventStream>,
+    last_playback: Option<ProtoPlayback>,
+    last_sync: SyncState,
+    last_health: Option<HealthTelemetry>,
+    last_queue_current: Option<TrackSummary>,
+    last_devices: Vec<Device>,
+    playlists_cache: Vec<Playlist>,
+    track_seq: u64,
+    seek_seq: u64,
+    last_track_uri: Option<String>,
+    queue_seq: u64,
+}
+
+impl SmoothieWorker {
+    pub(crate) fn new(
+        dirs: AppDirs,
+        _art: ArtLoader,
+        activity: Arc<NetActivity>,
+        event_tx: std::sync::mpsc::Sender<Event>,
+        waker: Waker,
+    ) -> Self {
+        Self {
+            dirs,
+            activity,
+            event_tx,
+            waker,
+            session: None,
+            ipc_events: None,
+            last_playback: None,
+            last_sync: SyncState::Detached,
+            last_health: None,
+            last_queue_current: None,
+            last_devices: Vec::new(),
+            playlists_cache: Vec::new(),
+            track_seq: 0,
+            seek_seq: 0,
+            last_track_uri: None,
+            queue_seq: 0,
+        }
+    }
+
+    fn emit(&self, event: Event) {
+        let _ = self.event_tx.send(event);
+        self.waker.wake();
+    }
+
+    pub(crate) async fn run(&mut self, mut command_rx: mpsc::UnboundedReceiver<Command>, connect_on_start: bool) {
+        if connect_on_start {
+            self.connect_daemon().await;
+        }
+
+        loop {
+            if let Some(ipc_rx) = self.ipc_events.as_mut() {
+                tokio::select! {
+                    cmd = command_rx.recv() => {
+                        match cmd {
+                            Some(Command::Shutdown) | None => break,
+                            Some(cmd) => self.handle_command(cmd).await,
+                        }
+                    }
+                    ev = ipc_rx.next() => {
+                        match ev {
+                            Some((_seq, event)) => self.handle_daemon_event(event).await,
+                            None => {
+                                self.session = None;
+                                self.ipc_events = None;
+                                self.emit(Event::Error("Lost connection to smoothied".to_owned()));
+                            }
+                        }
+                    }
+                }
+            } else {
+                match command_rx.recv().await {
+                    Some(Command::Shutdown) | None => break,
+                    Some(cmd) => self.handle_command(cmd).await,
+                }
+            }
+        }
+    }
+
+    async fn connect_daemon(&mut self) {
+        self.emit(Event::Auth(AuthStatus::Connecting));
+        let opts = ConnectOptions::new(default_endpoint(), false, CLIENT_NAME);
+        match DaemonClient::connect_or_spawn(&opts).await {
+            Ok(client) => {
+                let (handle, event_stream) = client.split();
+                let snapshot = handle.initial_snapshot().clone();
+                self.session = Some(handle);
+                self.ipc_events = Some(event_stream);
+                self.apply_snapshot(snapshot).await;
+            }
+            Err(err) => {
+                log::warn!("failed to connect to smoothied: {err}");
+                self.emit(Event::Auth(AuthStatus::Failed(format!(
+                    "Could not connect to smoothied: {err}"
+                ))));
+            }
+        }
+    }
+
+    async fn ensure_session(&mut self) -> Option<DaemonHandle> {
+        if self.session.is_none() {
+            self.connect_daemon().await;
+        }
+        self.session.clone()
+    }
+
+    async fn apply_snapshot(&mut self, snapshot: DaemonSnapshot) {
+        self.last_sync = snapshot.sync_state;
+        self.last_playback = Some(snapshot.playback.clone());
+        self.last_health = Some(snapshot.health.clone());
+        self.last_queue_current = snapshot.queue.current.clone();
+        self.activity
+            .set_busy(snapshot.library_sync.phase == LibrarySyncPhase::Running);
+
+        if snapshot.health.oauth_authenticated || snapshot.playlist_count > 0 {
+            self.emit(Event::Auth(AuthStatus::Connected {
+                username: PLACEHOLDER_USER_ID.to_owned(),
+            }));
+            self.emit(Event::Api(Box::new(ApiResponse::Me(Ok(
+                placeholder_user(),
+            )))));
+        } else {
+            self.emit(Event::Auth(AuthStatus::SignedOut));
+        }
+
+        self.emit_soloist_playback_status(&snapshot.health);
+        self.emit_playback_update(&snapshot.playback, false);
+
+        if let Some(session) = self.session.clone() {
+            self.refresh_playlists(&session, 0).await;
+            self.refresh_queue(&session, self.queue_seq).await;
+        }
+    }
+
+    fn emit_soloist_playback_status(&self, health: &HealthTelemetry) {
+        if health.soloist_connected {
+            let device_id = health
+                .soloist_device_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned())
+                .unwrap_or_else(|| "smoothie-local".to_owned());
+            self.emit(Event::Playback(LocalPlayback::Ready { device_id }));
+        } else {
+            self.emit(Event::Playback(LocalPlayback::Connecting));
+        }
+    }
+
+    fn emit_playback_update(&mut self, pb: &ProtoPlayback, is_seek: bool) {
+        let next_uri = pb.item.as_ref().map(|item| item.uri.as_str().to_owned());
+        if next_uri != self.last_track_uri {
+            self.track_seq = self.track_seq.saturating_add(1);
+            self.last_track_uri = next_uri;
+        }
+        if is_seek {
+            self.seek_seq = self.seek_seq.saturating_add(1);
+        }
+        let local = playback_state_to_local_state(pb, self.track_seq, self.seek_seq);
+        self.emit(Event::Local(Box::new(local)));
+    }
+
+    async fn handle_daemon_event(&mut self, event: ProtoEvent) {
+        match event {
+            ProtoEvent::PlaybackChanged(pb) => {
+                self.last_playback = Some((*pb).clone());
+                self.emit_playback_update(&pb, false);
+            }
+            ProtoEvent::PositionCorrected(anchor) => {
+                if let Some(mut pb) = self.last_playback.clone() {
+                    pb.position = Some(anchor);
+                    self.last_playback = Some(pb.clone());
+                    self.emit_playback_update(&pb, true);
+                }
+            }
+            ProtoEvent::SyncStateChanged {
+                state,
+                active_device_id,
+                active_context_uri,
+            } => {
+                self.last_sync = state;
+                if let Some(mut pb) = self.last_playback.clone() {
+                    pb.is_local_active = state == SyncState::LocalActive;
+                    pb.active_device_id = active_device_id;
+                    pb.context_uri = active_context_uri;
+                    self.last_playback = Some(pb.clone());
+                    self.emit_playback_update(&pb, false);
+                }
+            }
+            ProtoEvent::QueueChanged(summary) => {
+                self.last_queue_current = summary.current;
+                if let Some(session) = self.session.clone() {
+                    self.queue_seq = self.queue_seq.saturating_add(1);
+                    self.refresh_queue(&session, self.queue_seq).await;
+                }
+            }
+            ProtoEvent::LibrarySyncProgress(state) => {
+                self.activity
+                    .set_busy(state.phase == LibrarySyncPhase::Running);
+            }
+            ProtoEvent::PlaylistsUpdated { .. } => {
+                if let Some(session) = self.session.clone() {
+                    self.refresh_playlists(&session, 0).await;
+                }
+            }
+            ProtoEvent::Notice {
+                level,
+                code,
+                message,
+                ..
+            } => {
+                if code == NoticeCode::ClientResyncRequired {
+                    if let Some(session) = self.session.clone()
+                        && let Ok((_, ResponseData::Snapshot(snap))) =
+                            session.request(ProtoCmd::GetSnapshot).await
+                    {
+                        self.apply_snapshot(*snap).await;
+                    }
+                    return;
+                }
+                if code == NoticeCode::AuthRequired {
+                    self.emit(Event::Auth(AuthStatus::SignedOut));
+                }
+                if matches!(level, NoticeLevel::Warning | NoticeLevel::Error) {
+                    self.emit(Event::Error(message));
+                }
+            }
+        }
+    }
+
+    async fn handle_command(&mut self, command: Command) {
+        match command {
+            Command::SignIn { .. } => self.handle_sign_in().await,
+            Command::CancelSignIn => {
+                self.emit(Event::Auth(AuthStatus::SignedOut));
+            }
+            Command::SignOut => {
+                self.emit(Event::Auth(AuthStatus::SignedOut));
+            }
+            Command::Player(player_cmd) => self.handle_player_command(player_cmd).await,
+            Command::Api(req) => self.handle_api_request(req).await,
+            Command::OpenThemesFolder => {
+                let dir = self.dirs.config.join("themes");
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = open::that(&dir);
+            }
+            Command::Autostart(request) => {
+                let result = tokio::task::spawn_blocking(move || {
+                    let registration = autostart();
+                    match request {
+                        AutostartRequest::Read => Ok(registration.state()),
+                        AutostartRequest::Set(mode) => registration
+                            .set(mode)
+                            .map_err(|err| err.to_string()),
+                    }
+                })
+                .await
+                .unwrap_or_else(|err| Err(err.to_string()));
+                self.emit(Event::Autostart { request, result });
+            }
+            Command::ClearAudioCache => {
+                let dir = self.dirs.audio_cache_dir();
+                let result = tokio::task::spawn_blocking(move || crate::storage::clear_audio(&dir))
+                    .await
+                    .unwrap_or_else(|err| {
+                        Err(crate::storage::ClearAudioError::Failed(err.to_string()))
+                    });
+                self.emit(Event::AudioCacheCleared(result));
+            }
+            Command::ListOutputDevices => {
+                self.emit(Event::OutputDevices(Ok(Vec::new())));
+            }
+            Command::DiscoverReceivers => {
+                self.emit(Event::Receivers(Vec::new()));
+            }
+            Command::Accent { url } => {
+                self.emit(Event::Accent {
+                    url,
+                    palette: Ok(Vec::new()),
+                });
+            }
+            Command::Lyrics(req) => {
+                // Lyrics fetching will move to `smoothied` in a follow-up backend upgrade.
+                self.emit(Event::Lyrics {
+                    uri: req.uri,
+                    result: Ok(None),
+                });
+            }
+            Command::Rootlist => {
+                self.emit(Event::Rootlist {
+                    result: Ok(crate::player::Rootlist::default()),
+                });
+            }
+            Command::LoadPlaylistCache { id, generation } => {
+                self.emit(Event::PlaylistCache {
+                    account_id: PLACEHOLDER_USER_ID.to_owned(),
+                    id,
+                    generation,
+                    cache: None,
+                });
+            }
+            Command::LoadLikedSongsCache { generation } => {
+                self.emit(Event::LikedSongsCache {
+                    account_id: PLACEHOLDER_USER_ID.to_owned(),
+                    generation,
+                    cache: None,
+                });
+            }
+            Command::LoadAccountCaches { generation } => {
+                self.emit(Event::AccountCaches {
+                    account_id: PLACEHOLDER_USER_ID.to_owned(),
+                    generation,
+                    playlists: None,
+                    home: None,
+                });
+            }
+            Command::FriendActivity(generation) => {
+                self.emit(Event::FriendActivity {
+                    generation,
+                    result: Ok(Vec::new()),
+                });
+            }
+            Command::PlayCounts { uri, generation } => {
+                self.emit(Event::PlayCounts {
+                    uri,
+                    generation,
+                    result: Ok(crate::session_reads::PageMetadata::default()),
+                });
+            }
+            Command::Radio { seed, generation } => {
+                self.emit(Event::Radio {
+                    seed,
+                    generation,
+                    result: Ok(Vec::new()),
+                });
+            }
+            Command::Shutdown => {}
+            _ => {}
+        }
+    }
+
+    async fn handle_sign_in(&mut self) {
+        let Some(session) = self.ensure_session().await else {
+            return;
+        };
+        match session.request(ProtoCmd::StartOAuthLogin).await {
+            Ok((_, ResponseData::OAuthUrl { url })) => {
+                let _ = open::that(&url);
+                self.emit(Event::Auth(AuthStatus::WaitingForBrowser { url }));
+                let poll_session = session.clone();
+                let event_tx = self.event_tx.clone();
+                let waker = self.waker.clone();
+                tokio::spawn(async move {
+                    for _ in 0..OAUTH_POLL_MAX_ATTEMPTS {
+                        tokio::time::sleep(OAUTH_POLL_INTERVAL).await;
+                        match poll_session.request(ProtoCmd::GetHealthAndTelemetry).await {
+                            Ok((_, ResponseData::Health(health))) if health.oauth_authenticated => {
+                                let _ = event_tx.send(Event::Auth(AuthStatus::Connected {
+                                    username: PLACEHOLDER_USER_ID.to_owned(),
+                                }));
+                                let _ = event_tx.send(Event::Api(Box::new(ApiResponse::Me(Ok(
+                                    placeholder_user(),
+                                )))));
+                                waker.wake();
+                                let _ = poll_session
+                                    .request(ProtoCmd::TriggerLibrarySync { force_full: false })
+                                    .await;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+            Ok(_) => {
+                self.emit(Event::Auth(AuthStatus::Connected {
+                    username: PLACEHOLDER_USER_ID.to_owned(),
+                }));
+                self.emit(Event::Api(Box::new(ApiResponse::Me(Ok(
+                    placeholder_user(),
+                )))));
+            }
+            Err(err) => {
+                self.emit(Event::Auth(AuthStatus::Failed(err.to_string())));
+            }
+        }
+    }
+
+    async fn handle_player_command(&mut self, cmd: PlayerCommand) {
+        let Some(session) = self.ensure_session().await else {
+            return;
+        };
+        let proto = match cmd {
+            PlayerCommand::Toggle => ProtoCmd::TogglePlay,
+            PlayerCommand::Next => ProtoCmd::Next,
+            PlayerCommand::Previous => ProtoCmd::Prev,
+            PlayerCommand::ClearQueue => ProtoCmd::QueueClearExternal,
+            PlayerCommand::AddToQueue(uri) => ProtoCmd::QueueAppend {
+                uris: vec![TrackUri::from(uri)],
+            },
+            PlayerCommand::RemoveNextTrack { index, .. } => ProtoCmd::QueueRemove {
+                indices: vec![index],
+            },
+            PlayerCommand::Seek(ms) => ProtoCmd::Seek {
+                position_ms: u64::from(ms),
+            },
+            PlayerCommand::Volume(v) => ProtoCmd::SetVolume {
+                pct: u16_volume_to_pct(v),
+            },
+            PlayerCommand::VolumePreview(_) => return,
+            PlayerCommand::Shuffle(enabled) => ProtoCmd::SetShuffle { enabled },
+            PlayerCommand::Repeat(mode) => ProtoCmd::SetRepeat {
+                mode: repeat_to_protocol(mode),
+            },
+            PlayerCommand::Transfer => ProtoCmd::ClaimLocal,
+            PlayerCommand::Load(spec) => {
+                if let Some(ctx) = spec.context_uri {
+                    ProtoCmd::PlayContext {
+                        context_uri: ContextUri::from(ctx),
+                        offset: spec.offset_index.map(|i| i as usize),
+                        position_ms: u64::from(spec.position_ms),
+                        resume_saved: false,
+                        apply_saved_prefs: true,
+                    }
+                } else if !spec.uris.is_empty() {
+                    ProtoCmd::PlayTracks {
+                        uris: spec.uris.into_iter().map(TrackUri::from).collect(),
+                        offset: spec.offset_index.unwrap_or(0) as usize,
+                        position_ms: u64::from(spec.position_ms),
+                    }
+                } else {
+                    return;
+                }
+            }
+        };
+
+        if let Err(err) = session.request(proto).await {
+            self.emit(Event::Error(format!("Playback command failed: {err}")));
+        }
+    }
+
+    async fn handle_api_request(&mut self, req: ApiRequest) {
+        let Some(session) = self.ensure_session().await else {
+            return;
+        };
+
+        match req {
+            ApiRequest::Me => {
+                self.emit(Event::Api(Box::new(ApiResponse::Me(Ok(
+                    placeholder_user(),
+                )))));
+            }
+            ApiRequest::Devices => {
+                self.activity.begin();
+                let res = session.request(ProtoCmd::ListDevices).await;
+                self.activity.end();
+                let mapped = match res {
+                    Ok((_, ResponseData::Devices(devices))) => {
+                        let converted: Vec<Device> =
+                            devices.iter().map(device_info_to_device).collect();
+                        self.last_devices = converted.clone();
+                        Ok(converted)
+                    }
+                    Ok(_) => Ok(Vec::new()),
+                    Err(err) => Err(client_error_to_api_error(&err)),
+                };
+                self.emit(Event::Api(Box::new(ApiResponse::Devices(mapped))));
+            }
+            ApiRequest::PlaybackState { seq } => {
+                // Serve from the daemon-pushed snapshot rather than triggering extra Web API polls.
+                let remote = self
+                    .last_playback
+                    .as_ref()
+                    .map(|pb| playback_state_to_remote_state(pb, &self.last_devices));
+                self.emit(Event::Api(Box::new(ApiResponse::PlaybackState {
+                    seq,
+                    result: Ok(remote),
+                })));
+            }
+            ApiRequest::Queue { seq } => {
+                self.queue_seq = seq;
+                self.refresh_queue(&session, seq).await;
+            }
+            ApiRequest::MyPlaylists { offset, generation } => {
+                if offset == 0 {
+                    self.refresh_playlists(&session, generation).await;
+                } else {
+                    self.emit(Event::Api(Box::new(ApiResponse::MyPlaylists {
+                        offset,
+                        generation,
+                        result: Ok(Page {
+                            items: Vec::new(),
+                            total: self.playlists_cache.len() as u32,
+                            limit: 0,
+                            offset,
+                            next: None,
+                        }),
+                    })));
+                }
+            }
+            ApiRequest::Playlist { id, generation } => {
+                if self.playlists_cache.is_empty() {
+                    self.refresh_playlists(&session, generation).await;
+                }
+                let result = self
+                    .playlists_cache
+                    .iter()
+                    .find(|p| p.id == id)
+                    .cloned()
+                    .ok_or_else(|| ApiError::Status {
+                        status: 404,
+                        message: format!("Playlist {id} not found in local library"),
+                    });
+                self.emit(Event::Api(Box::new(ApiResponse::Playlist {
+                    id,
+                    generation,
+                    result,
+                })));
+            }
+            ApiRequest::PlaylistItems {
+                id,
+                offset,
+                generation,
+            } => {
+                let res = session
+                    .request(ProtoCmd::GetPlaylistTracks {
+                        playlist_id: PlaylistId::from(id.clone()),
+                    })
+                    .await;
+                let result = match res {
+                    Ok((_, ResponseData::Tracks(tracks))) => {
+                        let total = tracks.len() as u32;
+                        let start = (offset as usize).min(tracks.len());
+                        let end = (start + PLAYLIST_PAGE_SIZE as usize).min(tracks.len());
+                        let items: Vec<PlaylistItem> = tracks[start..end]
+                            .iter()
+                            .map(|t| {
+                                let playable = PlayableItem::Track(track_summary_to_track(t));
+                                PlaylistItem {
+                                    added_at: None,
+                                    added_by: None,
+                                    is_local: false,
+                                    item: Some(playable.clone()),
+                                    track: Some(playable),
+                                }
+                            })
+                            .collect();
+                        let next = (end < tracks.len()).then(|| format!("local:{end}"));
+                        Ok(Page {
+                            items,
+                            total,
+                            limit: PLAYLIST_PAGE_SIZE,
+                            offset,
+                            next,
+                        })
+                    }
+                    Ok(_) => Ok(Page::default()),
+                    Err(err) => Err(client_error_to_api_error(&err)),
+                };
+                self.emit(Event::Api(Box::new(ApiResponse::PlaylistItems {
+                    id,
+                    offset,
+                    generation,
+                    result,
+                })));
+            }
+            ApiRequest::Search { query, serial } | ApiRequest::SearchCatalogue { query, serial } => {
+                let res = session
+                    .request(ProtoCmd::SearchLibrary {
+                        query: query.clone(),
+                        limit: SEARCH_LIMIT,
+                    })
+                    .await;
+                let result = match res {
+                    Ok((_, ResponseData::Tracks(tracks))) => {
+                        let converted: Vec<Track> =
+                            tracks.iter().map(track_summary_to_track).collect();
+                        Ok(SearchResults {
+                            tracks: Some(Page::whole(converted)),
+                            ..SearchResults::default()
+                        })
+                    }
+                    Ok(_) => Ok(SearchResults::default()),
+                    Err(err) => Err(client_error_to_api_error(&err)),
+                };
+                self.emit(Event::Api(Box::new(ApiResponse::Search {
+                    query,
+                    serial,
+                    result,
+                })));
+            }
+            ApiRequest::Transfer { device_id, .. } => {
+                let is_local = self
+                    .last_health
+                    .as_ref()
+                    .and_then(|h| h.soloist_device_id.as_ref())
+                    .is_some_and(|local_id| local_id.as_str() == device_id);
+                let cmd = if is_local {
+                    ProtoCmd::ClaimLocal
+                } else {
+                    ProtoCmd::TransferTo {
+                        device_id: DeviceId::from(device_id.clone()),
+                        handoff_queue: true,
+                    }
+                };
+                let result = session
+                    .request(cmd)
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| client_error_to_api_error(&err));
+                self.emit(Event::Api(Box::new(ApiResponse::Transferred {
+                    device_id,
+                    result,
+                })));
+            }
+            ApiRequest::Remote {
+                action,
+                play,
+                position_ms,
+                percent,
+                flag,
+                repeat,
+                ..
+            } => {
+                let cmd = match action {
+                    RemoteAction::Play => match play {
+                        Some(req) => play_request_to_proto(req),
+                        None => Some(ProtoCmd::Resume),
+                    },
+                    RemoteAction::Pause => Some(ProtoCmd::Pause),
+                    RemoteAction::Next => Some(ProtoCmd::Next),
+                    RemoteAction::Previous => Some(ProtoCmd::Prev),
+                    RemoteAction::Seek => Some(ProtoCmd::Seek {
+                        position_ms: u64::from(position_ms),
+                    }),
+                    RemoteAction::Volume { .. } => Some(ProtoCmd::SetVolume { pct: percent }),
+                    RemoteAction::Shuffle => Some(ProtoCmd::SetShuffle { enabled: flag }),
+                    RemoteAction::Repeat => Some(ProtoCmd::SetRepeat {
+                        mode: repeat_to_protocol(RepeatMode::from_api(&repeat)),
+                    }),
+                };
+                let result = if let Some(cmd) = cmd {
+                    session
+                        .request(cmd)
+                        .await
+                        .map(|_| ())
+                        .map_err(|err| client_error_to_api_error(&err))
+                } else {
+                    Ok(())
+                };
+                self.emit(Event::Api(Box::new(ApiResponse::Remote { action, result })));
+            }
+            ApiRequest::ShufflePlay { play, .. } => {
+                let _ = session.request(ProtoCmd::SetShuffle { enabled: true }).await;
+                let result = if let Some(cmd) = play_request_to_proto(play) {
+                    session
+                        .request(cmd)
+                        .await
+                        .map(|_| ())
+                        .map_err(|err| client_error_to_api_error(&err))
+                } else {
+                    Ok(())
+                };
+                self.emit(Event::Api(Box::new(ApiResponse::Remote {
+                    action: RemoteAction::Play,
+                    result,
+                })));
+            }
+            ApiRequest::AddToQueue { uri, label, .. } => {
+                let result = session
+                    .request(ProtoCmd::QueueAppend {
+                        uris: vec![TrackUri::from(uri)],
+                    })
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| client_error_to_api_error(&err));
+                self.emit(Event::Api(Box::new(ApiResponse::QueueAdded {
+                    label,
+                    result,
+                })));
+            }
+            ApiRequest::AddManyToQueue { request, uris, .. } => {
+                let added = uris.len();
+                let result = session
+                    .request(ProtoCmd::QueueAppend {
+                        uris: uris.into_iter().map(TrackUri::from).collect(),
+                    })
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| client_error_to_api_error(&err));
+                self.emit(Event::Api(Box::new(ApiResponse::QueueBatchAdded {
+                    request,
+                    added,
+                    result,
+                })));
+            }
+            ApiRequest::CreatePlaylist { name, public, .. } => {
+                let result = match session
+                    .request(ProtoCmd::QueueSaveAsPlaylist { name, public })
+                    .await
+                {
+                    Ok((_, ResponseData::PlaylistCreated(summary))) => {
+                        Ok(playlist_summary_to_playlist(&summary))
+                    }
+                    Ok(_) => Err(ApiError::Decode("unexpected daemon response".to_owned())),
+                    Err(err) => Err(client_error_to_api_error(&err)),
+                };
+                self.emit(Event::Api(Box::new(ApiResponse::PlaylistCreated(result))));
+            }
+            // Catalog endpoints not yet exposed by `smoothied` degrade cleanly to empty pages.
+            ApiRequest::RecentlyPlayed {
+                who,
+                generation,
+                limit,
+                ..
+            } => {
+                self.emit(Event::Api(Box::new(ApiResponse::RecentlyPlayed {
+                    who,
+                    generation,
+                    limit,
+                    result: Ok(CursorPage::default()),
+                })));
+            }
+            ApiRequest::TopTracks {
+                period,
+                offset,
+                full,
+                generation,
+            } => {
+                self.emit(Event::Api(Box::new(ApiResponse::TopTracks {
+                    period,
+                    offset,
+                    full,
+                    generation,
+                    result: Ok(Page::default()),
+                })));
+            }
+            ApiRequest::TopArtists { generation } => {
+                self.emit(Event::Api(Box::new(ApiResponse::TopArtists {
+                    generation,
+                    result: Ok(Vec::new()),
+                })));
+            }
+            ApiRequest::Recommendations { generation, .. } => {
+                self.emit(Event::Api(Box::new(ApiResponse::Recommendations {
+                    generation,
+                    result: Ok(Vec::new()),
+                })));
+            }
+            ApiRequest::MadeForYou { generation, .. } => {
+                self.emit(Event::Api(Box::new(ApiResponse::MadeForYou {
+                    generation,
+                    personalized: false,
+                    result: Ok(Vec::new()),
+                    top_mixes: Ok(Vec::new()),
+                })));
+            }
+            ApiRequest::NewReleases { generation } => {
+                self.emit(Event::Api(Box::new(ApiResponse::NewReleases {
+                    generation,
+                    result: Ok(Vec::new()),
+                })));
+            }
+            ApiRequest::NewReleaseTracks { generation, .. } => {
+                self.emit(Event::Api(Box::new(ApiResponse::NewReleaseTracks {
+                    generation,
+                    result: Ok(Vec::new()),
+                })));
+            }
+            ApiRequest::HiddenSongs { generation } => {
+                self.emit(Event::Api(Box::new(ApiResponse::HiddenSongs {
+                    generation,
+                    result: Ok(Vec::new()),
+                })));
+            }
+            ApiRequest::SavedTracks { offset, generation } => {
+                self.emit(Event::Api(Box::new(ApiResponse::SavedTracks {
+                    offset,
+                    generation,
+                    account_id: Some(PLACEHOLDER_USER_ID.to_owned()),
+                    result: Ok(Page::default()),
+                })));
+            }
+            ApiRequest::SavedAlbums { offset } => {
+                self.emit(Event::Api(Box::new(ApiResponse::SavedAlbums {
+                    offset,
+                    result: Ok(Page::default()),
+                })));
+            }
+            ApiRequest::FollowedArtists { after } => {
+                self.emit(Event::Api(Box::new(ApiResponse::FollowedArtists {
+                    after,
+                    result: Ok(CursorPage::default()),
+                })));
+            }
+            ApiRequest::SavedShows { offset } => {
+                self.emit(Event::Api(Box::new(ApiResponse::SavedShows {
+                    offset,
+                    result: Ok(Page::default()),
+                })));
+            }
+            ApiRequest::SavedEpisodes { offset } => {
+                self.emit(Event::Api(Box::new(ApiResponse::SavedEpisodes {
+                    offset,
+                    result: Ok(Page::default()),
+                })));
+            }
+            ApiRequest::Contains { uris } => {
+                let len = uris.len();
+                self.emit(Event::Api(Box::new(ApiResponse::Contains {
+                    uris,
+                    result: Ok(vec![false; len]),
+                })));
+            }
+            ApiRequest::HomeEpisodes { generation, .. } => {
+                self.emit(Event::Api(Box::new(ApiResponse::HomeEpisodes {
+                    generation,
+                    result: Ok(Vec::new()),
+                })));
+            }
+            ApiRequest::SearchPlaylists { query, serial } => {
+                let q = query.to_lowercase();
+                let items: Vec<Playlist> = self
+                    .playlists_cache
+                    .iter()
+                    .filter(|p| p.name.to_lowercase().contains(&q))
+                    .cloned()
+                    .collect();
+                self.emit(Event::Api(Box::new(ApiResponse::SearchPlaylists {
+                    query,
+                    serial,
+                    result: Ok(Page::whole(items)),
+                })));
+            }
+            _ => {}
+        }
+    }
+
+    async fn refresh_playlists(&mut self, session: &DaemonHandle, generation: u64) {
+        let res = session.request(ProtoCmd::ListPlaylists).await;
+        let result = match res {
+            Ok((_, ResponseData::Playlists(list))) => {
+                let converted: Vec<Playlist> =
+                    list.iter().map(playlist_summary_to_playlist).collect();
+                self.playlists_cache = converted.clone();
+                Ok(Page::whole(converted))
+            }
+            Ok(_) => Ok(Page::default()),
+            Err(err) => Err(client_error_to_api_error(&err)),
+        };
+        self.emit(Event::Api(Box::new(ApiResponse::MyPlaylists {
+            offset: 0,
+            generation,
+            result,
+        })));
+    }
+
+    async fn refresh_queue(&mut self, session: &DaemonHandle, seq: u64) {
+        let res = session
+            .request(ProtoCmd::GetQueueSlice {
+                offset: 0,
+                limit: QUEUE_SLICE_LIMIT,
+            })
+            .await;
+        let result = match res {
+            Ok((_, ResponseData::QueueSlice(slice))) => {
+                let current = self
+                    .last_queue_current
+                    .as_ref()
+                    .or_else(|| self.last_playback.as_ref().and_then(|p| p.item.as_ref()));
+                Ok(queue_slice_to_queue(current, &slice))
+            }
+            Ok(_) => Ok(Queue::default()),
+            Err(err) => Err(client_error_to_api_error(&err)),
+        };
+        self.emit(Event::Api(Box::new(ApiResponse::Queue { seq, result })));
+    }
+}
+
+fn play_request_to_proto(req: PlayRequest) -> Option<ProtoCmd> {
+    if let Some(ctx) = req.context_uri {
+        Some(ProtoCmd::PlayContext {
+            context_uri: ContextUri::from(ctx),
+            offset: req.offset_position.map(|i| i as usize),
+            position_ms: u64::from(req.position_ms),
+            resume_saved: false,
+            apply_saved_prefs: true,
+        })
+    } else if !req.uris.is_empty() {
+        Some(ProtoCmd::PlayTracks {
+            uris: req.uris.into_iter().map(TrackUri::from).collect(),
+            offset: req.offset_position.unwrap_or(0) as usize,
+            position_ms: u64::from(req.position_ms),
+        })
+    } else {
+        None
+    }
+}
+
+fn u16_volume_to_pct(vol: u16) -> u8 {
+    (((u32::from(vol) * 100) + 32_767) / 65_535).min(100) as u8
+}
+
+fn pct_to_u16_volume(pct: u8) -> u16 {
+    (((u32::from(pct.min(100)) * 65_535) + 50) / 100) as u16
+}
+
+pub(crate) fn repeat_from_protocol(mode: ProtoRepeat) -> RepeatMode {
+    match mode {
+        ProtoRepeat::Off => RepeatMode::Off,
+        ProtoRepeat::Context => RepeatMode::Context,
+        ProtoRepeat::Track => RepeatMode::Track,
+    }
+}
+
+pub(crate) fn repeat_to_protocol(mode: RepeatMode) -> ProtoRepeat {
+    match mode {
+        RepeatMode::Off => ProtoRepeat::Off,
+        RepeatMode::Context => ProtoRepeat::Context,
+        RepeatMode::Track => ProtoRepeat::Track,
+    }
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn anchor_to_local_position(anchor: PositionAnchor, playing: bool) -> (u32, Option<Instant>) {
+    if playing && anchor.speed > 0.0 {
+        let elapsed_ms = now_epoch_ms().saturating_sub(anchor.timestamp_ms).max(0) as u64;
+        let scaled = (elapsed_ms as f64 * f64::from(anchor.speed)) as u64;
+        let current = anchor.position_ms.saturating_add(scaled).min(u32::MAX as u64) as u32;
+        (current, Some(Instant::now()))
+    } else {
+        (anchor.position_ms.min(u32::MAX as u64) as u32, None)
+    }
+}
+
+pub(crate) fn track_summary_to_track(summary: &TrackSummary) -> Track {
+    let uri = summary.uri.as_str().to_owned();
+    let id = uri.strip_prefix("spotify:track:").map(str::to_owned);
+    let artists: Vec<ArtistRef> = summary
+        .artists
+        .iter()
+        .map(|a| ArtistRef {
+            id: a.id.as_ref().map(|id| id.as_str().to_owned()),
+            name: a.name.clone(),
+            uri: a
+                .id
+                .as_ref()
+                .map(|id| format!("spotify:artist:{}", id.as_str())),
+        })
+        .collect();
+    let images = summary
+        .cover_url
+        .as_ref()
+        .map(|url| {
+            vec![Image {
+                url: url.clone(),
+                width: None,
+                height: None,
+            }]
+        })
+        .unwrap_or_default();
+    let album_id = summary
+        .album
+        .id
+        .as_ref()
+        .map(|id| id.as_str().to_owned())
+        .unwrap_or_default();
+    let album_uri = if album_id.is_empty() {
+        String::new()
+    } else {
+        format!("spotify:album:{album_id}")
+    };
+    Track {
+        id,
+        name: summary.name.clone(),
+        uri,
+        duration_ms: summary.duration_ms.min(u32::MAX as u64) as u32,
+        explicit: summary.explicit,
+        artists: artists.clone(),
+        album: Some(Album {
+            id: album_id,
+            name: summary.album.name.clone(),
+            uri: album_uri,
+            images,
+            artists,
+            release_date: summary.release_year.map(|y| y.to_string()),
+            ..Album::default()
+        }),
+        external_ids: ExternalIds {
+            isrc: summary.isrc.clone(),
+        },
+        linked_from: summary.linked_from_uri.as_ref().map(|u| LinkedTrack {
+            id: u.as_str().strip_prefix("spotify:track:").map(str::to_owned),
+            uri: u.as_str().to_owned(),
+        }),
+        ..Track::default()
+    }
+}
+
+pub(crate) fn track_summary_to_local_track(summary: &TrackSummary) -> LocalTrack {
+    LocalTrack {
+        uri: summary.uri.as_str().to_owned(),
+        title: summary.name.clone(),
+        artists: summary
+            .artists
+            .iter()
+            .map(|a| ArtistRef {
+                id: a.id.as_ref().map(|id| id.as_str().to_owned()),
+                name: a.name.clone(),
+                uri: a
+                    .id
+                    .as_ref()
+                    .map(|id| format!("spotify:artist:{}", id.as_str())),
+            })
+            .collect(),
+        album: summary.album.name.clone(),
+        art_url: summary.cover_url.clone(),
+        art_small_url: summary.cover_url.clone(),
+        duration_ms: summary.duration_ms.min(u32::MAX as u64) as u32,
+        is_episode: false,
+    }
+}
+
+pub(crate) fn playlist_summary_to_playlist(summary: &PlaylistSummary) -> Playlist {
+    let id = summary.id.as_str().to_owned();
+    let images = summary
+        .cover_url
+        .as_ref()
+        .map(|url| {
+            vec![Image {
+                url: url.clone(),
+                width: None,
+                height: None,
+            }]
+        })
+        .unwrap_or_default();
+    Playlist {
+        id: id.clone(),
+        name: summary.name.clone(),
+        uri: format!("spotify:playlist:{id}"),
+        description: None,
+        images,
+        owner: Owner {
+            id: Some(summary.owner_name.clone()),
+            display_name: Some(summary.owner_name.clone()),
+            uri: None,
+        },
+        public: summary.public,
+        collaborative: summary.collaborative,
+        snapshot_id: Some(summary.snapshot_id.clone()),
+        tracks: Some(TrackCount {
+            total: summary.track_count,
+        }),
+        items_count: Some(TrackCount {
+            total: summary.track_count,
+        }),
+        ..Playlist::default()
+    }
+}
+
+pub(crate) fn device_info_to_device(info: &DeviceInfo) -> Device {
+    Device {
+        id: Some(info.id.as_str().to_owned()),
+        name: info.name.clone(),
+        is_active: info.is_active,
+        is_restricted: info.is_restricted,
+        volume_percent: info.volume_pct,
+        supports_volume: Some(!info.is_restricted),
+        kind: info.device_type.clone(),
+    }
+}
+
+pub(crate) fn playback_state_to_local_state(
+    pb: &ProtoPlayback,
+    track_seq: u64,
+    seek_seq: u64,
+) -> LocalState {
+    let playback = match pb.status {
+        PlaybackStatus::Idle => Playback::Stopped,
+        PlaybackStatus::Buffering => Playback::Loading,
+        PlaybackStatus::Playing => Playback::Playing,
+        PlaybackStatus::Paused => Playback::Paused,
+    };
+    let playing = playback == Playback::Playing;
+    let (position_ms, position_at) = pb
+        .position
+        .map(|anchor| anchor_to_local_position(anchor, playing))
+        .unwrap_or((0, None));
+    LocalState {
+        playback,
+        track: pb.item.as_ref().map(track_summary_to_local_track),
+        position_ms,
+        position_at,
+        volume: pct_to_u16_volume(pb.volume_pct),
+        shuffle: pb.shuffle,
+        repeat: repeat_from_protocol(pb.repeat),
+        connected: true,
+        username: PLACEHOLDER_USER_ID.to_owned(),
+        active_client: pb
+            .active_device_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned())
+            .unwrap_or_default(),
+        error: None,
+        seek_sequence: seek_seq,
+        loading: playback == Playback::Loading,
+        loading_uri: None,
+        track_sequence: track_seq,
+        replay_pending: false,
+    }
+}
+
+pub(crate) fn playback_state_to_remote_state(
+    pb: &ProtoPlayback,
+    devices: &[Device],
+) -> UiPlaybackState {
+    let active_device = pb.active_device_id.as_ref().and_then(|id| {
+        devices
+            .iter()
+            .find(|d| d.id.as_deref() == Some(id.as_str()))
+            .cloned()
+    });
+    let playing = pb.status == PlaybackStatus::Playing;
+    let (progress_ms, _) = pb
+        .position
+        .map(|anchor| anchor_to_local_position(anchor, playing))
+        .unwrap_or((0, None));
+    UiPlaybackState {
+        device: active_device,
+        repeat_state: pb.repeat.as_str().to_owned(),
+        shuffle_state: pb.shuffle,
+        context: pb.context_uri.as_ref().map(|uri| Context {
+            uri: uri.as_str().to_owned(),
+            kind: String::new(),
+        }),
+        timestamp: now_epoch_ms().max(0) as u64,
+        progress_ms: Some(progress_ms),
+        is_playing: playing,
+        item: pb
+            .item
+            .as_ref()
+            .map(|item| PlayableItem::Track(track_summary_to_track(item))),
+        currently_playing_type: pb.item.as_ref().map(|_| "track".to_owned()),
+    }
+}
+
+pub(crate) fn queue_slice_to_queue(current: Option<&TrackSummary>, slice: &QueueSlice) -> Queue {
+    Queue {
+        currently_playing: current.map(|t| PlayableItem::Track(track_summary_to_track(t))),
+        queue: slice
+            .entries
+            .iter()
+            .map(|entry| PlayableItem::Track(track_summary_to_track(&entry.track)))
+            .collect(),
+    }
+}
+
+pub(crate) fn placeholder_user() -> User {
+    User {
+        id: PLACEHOLDER_USER_ID.to_owned(),
+        display_name: Some("Smoothie".to_owned()),
+        images: Vec::new(),
+        product: Some("premium".to_owned()),
+        country: None,
+        uri: None,
+    }
+}
+
+fn client_error_to_api_error(err: &ClientError) -> ApiError {
+    match err {
+        ClientError::Daemon(IpcError::RateLimited { .. }) => ApiError::RateLimited,
+        ClientError::Daemon(IpcError::NotAuthenticated) => ApiError::NotSignedIn,
+        ClientError::Daemon(ipc) => ApiError::Status {
+            status: 500,
+            message: ipc.to_string(),
+        },
+        other => ApiError::Network(other.to_string()),
+    }
+}

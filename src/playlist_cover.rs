@@ -4,7 +4,6 @@ use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::Arc;
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{ImageDecoder, ImageFormat, ImageReader};
 
 /// Spotify limits the complete Base64 request body to 256 KB.
@@ -86,13 +85,12 @@ pub fn prepare(bytes: &[u8]) -> Result<Cover, String> {
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
                 .encode_image(&rgb)
                 .map_err(|_| "Couldn't encode this image. Try another file.")?;
-            let encoded = STANDARD.encode(&jpeg);
-            if encoded.len() <= MAX_PAYLOAD {
-                use sha2::{Digest, Sha256};
-                let uri = format!("bytes://playlist-cover-{:x}.jpg", Sha256::digest(&jpeg));
+            if jpeg.len() * 4 / 3 <= MAX_PAYLOAD {
+                use sha1::{Digest, Sha1};
+                let uri = format!("bytes://playlist-cover-{:x}.jpg", Sha1::digest(&jpeg));
                 return Ok(Cover {
                     jpeg: jpeg.into(),
-                    encoded: encoded.into(),
+                    encoded: Arc::from(""),
                     uri,
                 });
             }

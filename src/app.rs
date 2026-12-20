@@ -618,7 +618,7 @@ pub struct App {
     activating_play: bool,
     pub devices_loading: bool,
     /// This computer's audio outputs, listed when the device picker asks.
-    pub output_devices: Loadable<Vec<fastframe_audio::DeviceInfo>>,
+    pub output_devices: Loadable<Vec<crate::player::OutputDeviceInfo>>,
     devices_fetched_at: Option<Instant>,
     /// The last device list read failed. A Soloist that just signed in is
     /// then looked for at the usual pace, not once a second, so a failing
@@ -1018,7 +1018,7 @@ pub struct App {
     /// found it, or how it gets it instead.
     pub update_support: Option<crate::updates::Support>,
     pub update_restart_arguments: Vec<String>,
-    pub update_receipt: Option<fastframe_update::Receipt>,
+    pub update_receipt: Option<crate::updates::Receipt>,
     held_update: Option<HeldUpdate>,
     /// Winamp window state and active skin.
     pub winamp: crate::winamp::WinampState,
@@ -15013,7 +15013,7 @@ impl App {
     /// that only a restart of the computer puts in place (#1055): that is
     /// news, not a failure, so it is shown as information.
     pub fn report_update_failure(&mut self, error: String) {
-        if error == fastframe_update::Launch::RESTART_TO_FINISH {
+        if error == crate::updates::Launch::RESTART_TO_FINISH {
             log::info!("{error}");
             self.toast(gettext(
                 self.locale,
@@ -16212,9 +16212,7 @@ pub(crate) fn local_file_key(uri: &str) -> String {
     if !uri.starts_with(LOCAL_URI_PREFIX) {
         return String::new();
     }
-    librespot_core::SpotifyUri::from_uri(uri)
-        .map(|uri| uri.to_uri())
-        .unwrap_or_default()
+    uri.to_owned()
 }
 
 /// Whether a day has passed since the banner last appeared. A missing,

@@ -150,10 +150,7 @@ pub enum ClearAudioError {
 /// a file it does not recognize, such as `.DS_Store`, is left and counted,
 /// and clearing goes on. Keep bucket directories: a download may still be
 /// finishing into one.
-pub(crate) fn clear_audio(
-    root: &Path,
-    cache: Option<&librespot_core::cache::Cache>,
-) -> Result<AudioCleared, ClearAudioError> {
+pub(crate) fn clear_audio(root: &Path) -> Result<AudioCleared, ClearAudioError> {
     let failed = |path: &Path, error: &dyn std::fmt::Display| {
         ClearAudioError::Failed(format!("{}: {error}", path.display()))
     };
@@ -176,25 +173,10 @@ pub(crate) fn clear_audio(
                 paths.push(entry.map_err(|error| failed(&path, &error))?.path());
             }
         } else if metadata.is_file() {
-            let deleted = if let Some(cache) = cache {
-                let Some(file) = audio_file_id(root, &path)
-                    .filter(|file| cache.file_path(*file).as_ref() == Some(&path))
-                else {
-                    log::warn!("left unrecognized audio cache file: {}", path.display());
-                    cleared.skipped += 1;
-                    continue;
-                };
-                match cache.remove_file(file) {
-                    Ok(()) => true,
-                    Err(error) if error.kind == librespot_core::error::ErrorKind::NotFound => false,
-                    Err(error) => return Err(failed(&path, &error)),
-                }
-            } else {
-                match std::fs::remove_file(&path) {
-                    Ok(()) => true,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                    Err(error) => return Err(failed(&path, &error)),
-                }
+            let deleted = match std::fs::remove_file(&path) {
+                Ok(()) => true,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(failed(&path, &error)),
             };
             if deleted {
                 cleared.bytes += metadata.len();
@@ -202,28 +184,6 @@ pub(crate) fn clear_audio(
         }
     }
     Ok(cleared)
-}
-
-/// Librespot stores a 20-byte file ID as two hex characters for the bucket
-/// and 38 for the file. Reject other paths rather than removing a different
-/// cache entry or leaving its size accounting stale.
-fn audio_file_id(root: &Path, path: &Path) -> Option<librespot_core::file_id::FileId> {
-    let relative = path.strip_prefix(root).ok()?;
-    let mut parts = relative.iter();
-    let bucket = parts.next()?.to_str()?;
-    let name = parts.next()?.to_str()?;
-    if parts.next().is_some() || bucket.len() != 2 || name.len() != 38 {
-        return None;
-    }
-    let hex = format!("{bucket}{name}");
-    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut id = [0; 20];
-    for (index, byte) in id.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
-    }
-    Some(librespot_core::file_id::FileId::from_raw(&id))
 }
 
 /// Decimal units. Keep nonempty

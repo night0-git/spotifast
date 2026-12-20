@@ -1,6 +1,6 @@
 use spotifast::{app, backend, paths, settings, single_instance, util};
 
-use clap::{CommandFactory, FromArgMatches, Parser};
+use clap::Parser;
 use fastframe_shell::window::Geometry;
 
 /// A fast, native Spotify client.
@@ -352,23 +352,8 @@ fn format_devices(snapshot: &str) -> String {
 }
 
 pub(crate) fn run() -> eframe::Result<()> {
-    // First of all: `--apply-update <job>` makes this process the update
-    // helper, which installs and exits; otherwise the receipt and error an
-    // update relaunch carries are taken out of the arguments.
-    let launch = fastframe_update::intercept(&spotifast::updates::CONFIG);
-    // Before any output is listed or opened.
     spotifast::sink::name_in_mixers();
-    // A MilkDrop child launch is a bare visualiser window, not the app: it has
-    // its own event loop and OpenGL context, reads the sound from a shared
-    // buffer, and never touches the app's state. Handle it before anything
-    // else, including the argument parser, which does not know its flags.
-    #[cfg(feature = "milkdrop")]
-    if let Some(args) = spotifast::milkdrop::child::Args::parse() {
-        std::process::exit(spotifast::milkdrop::child::run(args));
-    }
-
-    let cli = Cli::from_arg_matches(&Cli::command().get_matches_from(&launch.arguments))
-        .unwrap_or_else(|error| error.exit());
+    let cli = Cli::parse();
     // Demo mode invents plays, settings, and a signed-in account. Without a
     // folder of its own it would write them into the real profile, where
     // they would pass for the user's history.
@@ -563,11 +548,7 @@ pub(crate) fn run() -> eframe::Result<()> {
     if load_themes {
         app.load_custom_themes(&waker);
     }
-    let receipt_shown = launch.receipt.is_some();
-    app.update_receipt = launch.receipt;
-    if let Some(error) = launch.error {
-        app.report_update_failure(error);
-    }
+    let receipt_shown = false;
     if let Some(guard) = &instance {
         app.set_remote_control(guard);
     }
@@ -579,14 +560,8 @@ pub(crate) fn run() -> eframe::Result<()> {
     if demo {
         spotifast::demo::populate(&mut app);
         spotifast::demo::apply_flags(&mut app, cli.demo_page.as_deref(), cli.demo_show.as_deref());
-        if let Some(feed) = &cli.demo_update_feed {
-            match fastframe_update::Source::local(feed) {
-                Ok(source) => app.update_source = source,
-                Err(error) => {
-                    eprintln!("{error:#}");
-                    std::process::exit(2);
-                }
-            }
+        if let Some(_feed) = &cli.demo_update_feed {
+            app.update_source = spotifast::updates::Source;
             app.update_restart_arguments =
                 vec!["--demo".into(), "--demo-page".into(), "settings".into()];
             if let Some(base) = &cli.demo_data {

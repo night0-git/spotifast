@@ -1,7 +1,7 @@
 //! The Spotify Connect device picker.
 
 use egui::{Align, CornerRadius, Layout, Rect, Sense, pos2, vec2};
-use fastframe_audio::DeviceInfo;
+use crate::player::OutputDeviceInfo as DeviceInfo;
 
 use crate::api::models::Device;
 use crate::app::App;

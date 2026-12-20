@@ -48,31 +48,40 @@ pub fn listen(_waker: crate::backend::Waker) {}
 #[cfg(unix)]
 async fn watch(waker: crate::backend::Waker) {
     use tokio::signal::unix::{SignalKind, signal};
-    let mut streams = Vec::new();
-    for (number, name) in [
-        (libc::SIGTERM, "SIGTERM"),
-        (libc::SIGINT, "SIGINT"),
-        (libc::SIGHUP, "SIGHUP"),
-    ] {
-        if ignored(number) {
-            continue;
-        }
-        match signal(SignalKind::from_raw(number)) {
-            Ok(stream) => streams.push((number, name, stream)),
-            Err(error) => log::warn!("Not listening for {name}: {error}"),
-        }
-    }
-    if streams.is_empty() {
+    let mut sigterm = (!ignored(libc::SIGTERM))
+        .then(|| signal(SignalKind::terminate()).ok())
+        .flatten();
+    let mut sigint = (!ignored(libc::SIGINT))
+        .then(|| signal(SignalKind::interrupt()).ok())
+        .flatten();
+    let mut sighup = (!ignored(libc::SIGHUP))
+        .then(|| signal(SignalKind::hangup()).ok())
+        .flatten();
+    if sigterm.is_none() && sigint.is_none() && sighup.is_none() {
         return;
     }
     loop {
-        let arrivals = streams.iter_mut().map(|(number, name, stream)| {
-            Box::pin(async move {
-                stream.recv().await;
-                (*number, *name)
-            })
-        });
-        let ((number, name), _, _) = futures_util::future::select_all(arrivals).await;
+        let (number, name) = tokio::select! {
+            Some(()) = async {
+                match sigterm.as_mut() {
+                    Some(s) => s.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => (libc::SIGTERM, "SIGTERM"),
+            Some(()) = async {
+                match sigint.as_mut() {
+                    Some(s) => s.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => (libc::SIGINT, "SIGINT"),
+            Some(()) = async {
+                match sighup.as_mut() {
+                    Some(s) => s.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => (libc::SIGHUP, "SIGHUP"),
+            else => break,
+        };
         if REQUESTED.swap(true, Ordering::AcqRel) {
             log::warn!("{name} again before Spotifast quit: ending it now");
             std::process::exit(128 + number);

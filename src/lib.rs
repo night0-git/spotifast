@@ -1,4 +1,4 @@
-//! Spotifast's internals, exposed so diagnostics and tests can reach them.
+//! Smoothie opt-in desktop frontend adapted from Spotifast.
 
 pub mod account_cache;
 pub mod api;
@@ -23,7 +23,6 @@ pub mod hyprland;
 pub mod i18n;
 pub mod images;
 pub mod liked;
-pub mod limiter;
 pub mod link;
 pub mod local_tags;
 pub mod look;
@@ -39,7 +38,6 @@ pub mod made_for_you;
 pub mod milkdrop;
 pub mod model;
 pub mod motion;
-pub mod new_releases;
 pub mod notch;
 pub mod opener;
 pub mod paths;
@@ -47,13 +45,13 @@ pub mod player;
 pub mod playlist_cover;
 pub mod power;
 pub mod prerelease;
-pub mod resample;
 pub mod session_reads;
 pub mod settings;
 pub mod single_instance;
 pub mod sink;
 pub mod skin;
 pub mod skin_previews;
+pub mod smoothie_bridge;
 pub mod soloist;
 pub mod sonos;
 mod storage;
