@@ -506,10 +506,7 @@ pub fn popup(app: &mut App, ctx: &egui::Context) {
                         .max_height(max_height),
                     egui::Vec2b::new(false, true),
                     |ui| {
-                        if !app.local_ready && soloist_id.is_none() {
-                            enable_playback_row(app, ui);
-                        }
-                        if rows.is_empty() && app.local_ready {
+                        if rows.is_empty() {
                             ui.add_space(8.0);
                             theme::subtle(
                                 ui,
@@ -532,7 +529,8 @@ pub fn popup(app: &mut App, ctx: &egui::Context) {
                                 };
                                 let is_local = device.id.is_some() && device.id == local_id;
                                 let is_soloist = device.id.is_some() && device.id == soloist_id;
-                                let active = device.id.is_some() && device.id == active_id;
+                                let active = device.is_active
+                                    || (device.id.is_some() && device.id == active_id);
                                 let name = if is_soloist {
                                     gettext(locale, "This computer").into_owned()
                                 } else if is_local {

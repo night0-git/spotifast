@@ -502,26 +502,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .unwrap_or(false);
     let mut changed = false;
     let mut any_visible = false;
-    let soloist = gettext(locale, "Spotify Soloist");
-    let soloist_rows = super::soloist::rows(app);
-    let soloist_keywords = row_matches(
-        &needle,
-        &soloist,
-        &gettext(locale, "Playback lossless setup key download updates"),
-    );
-    if soloist_keywords || section_matches(&needle, &soloist, &soloist_rows) {
-        any_visible = true;
-        // A word only the section knows shows it whole.
-        let rows_needle = if soloist_keywords {
-            ""
-        } else {
-            needle.as_str()
-        };
-        section(ui, &palette, &soloist, |ui| {
-            super::soloist::settings(app, ui, rows_needle, &soloist, &soloist_rows);
-        });
-    }
-
     let open_folder = gettext(locale, "Open folder");
 
     let wanted = app

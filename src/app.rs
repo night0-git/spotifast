@@ -1321,8 +1321,8 @@ impl App {
             .last_page
             .as_deref()
             .and_then(Page::decode)
-            .filter(|page| !matches!(page, Page::Settings | Page::Queue))
-            .unwrap_or(Page::Home);
+            .filter(|page| !matches!(page, Page::Settings | Page::Home))
+            .unwrap_or(Page::Queue);
 
         let palette = settings.fixed_palette().unwrap_or_else(Palette::dark);
         let mut app = Self {
@@ -1907,21 +1907,10 @@ impl App {
             })
     }
 
-    /// What Soloist's state does to the window. Setup belongs to people who
-    /// have not finished it. Once they have, nothing Soloist does takes the
-    /// app away: a stopped player is a banner over a working library.
+    /// `smoothied` manages Soloist externally, so Spotifast never blocks the window
+    /// behind its legacy Soloist setup or loading screens.
     pub fn soloist_view(&self) -> SoloistView {
-        use crate::soloist::Status;
-        if self.show_soloist_onboarding() {
-            SoloistView::Setup
-        } else if !self.soloist_waiting()
-            || self.soloist_settled
-            || matches!(self.soloist_status, Status::NeedsKey | Status::Failed(_))
-        {
-            SoloistView::App
-        } else {
-            SoloistView::Loading
-        }
+        SoloistView::App
     }
 
     /// Spotifast is bringing the player back and needs nothing from the
@@ -2179,10 +2168,10 @@ impl App {
     /// A running child is not usable until its Connect device has been
     /// verified against the signed-in account. Never fall through to the
     /// built-in player while the chosen player is starting or needs help.
+    /// `smoothied` owns Soloist externally, so Spotifast must never hold play
+    /// requests or show its legacy Soloist reconnecting banner.
     pub fn soloist_waiting(&self) -> bool {
-        self.settings.soloist_enabled
-            && !(matches!(self.soloist_status, crate::soloist::Status::Ready { .. })
-                && self.soloist_device_id.is_some())
+        false
     }
 
     pub fn soloist_wait_message(&self) -> Cow<'static, str> {
@@ -4809,25 +4798,6 @@ impl App {
 
     fn tick(&mut self, ctx: &egui::Context) {
         self.poll_custom_themes(ctx);
-        self.retry_soloist_when_due(ctx);
-        self.apply_soloist_prefs_when_due(ctx);
-        if self.queued_play.is_some() && self.soloist_waiting() && !self.soloist_recovering() {
-            self.soloist_give_up();
-        }
-        if self.soloist_view() == SoloistView::Loading {
-            let waited = self.soloist_status_at.elapsed();
-            if self.is_connected() && waited >= SOLOIST_LOADING_GRACE {
-                self.soloist_settled = true;
-            } else {
-                ctx.request_repaint_after(SOLOIST_LOADING_GRACE.saturating_sub(waited));
-            }
-        } else if self.soloist_recovering()
-            && self.soloist_status_at.elapsed() < SOLOIST_PAIRING_GRACE
-        {
-            ctx.request_repaint_after(
-                SOLOIST_PAIRING_GRACE.saturating_sub(self.soloist_status_at.elapsed()),
-            );
-        }
         if let Some(wait) = self.window_focus(ctx.input(|input| {
             // A minimised window is away even where it keeps focus.
             let viewport = input.viewport();
@@ -4840,21 +4810,9 @@ impl App {
             ctx.request_repaint_after(wait);
         }
         let now = Instant::now();
-        if self.winamp_level_reassert > 0 {
-            self.winamp_level_reassert -= 1;
-            self.push_winamp_level(ctx);
-            // The window can be idle right after opening, so drive the next
-            // frame to make sure the re-assert actually runs.
-            if self.winamp_level_reassert > 0 {
-                ctx.request_repaint();
-            }
-        }
-        // The zoom is the main window's: a pass without a window, or in the
-        // mini player at its own scale, neither applies nor saves it.
-        let main_window = !self.window_hidden && !self.settings.winamp_window;
         // Each new main window takes the saved zoom; Ctrl+plus/minus is
         // remembered for the next start.
-        if main_window
+        if !self.window_hidden
             && let Some(zoom) = fastframe_shell::window::keep_zoom(ctx, self.settings.zoom)
         {
             self.settings.zoom = zoom;
@@ -4862,8 +4820,6 @@ impl App {
         }
         self.toasts
             .retain(|toast| toast.created.elapsed() < TOAST_LIFETIME);
-        // The chosen row stays marked only while its song is the current
-        // one; a later return to that song may be another copy.
         if self
             .played_row
             .as_ref()
@@ -4871,42 +4827,8 @@ impl App {
         {
             self.played_row = None;
         }
-        self.maybe_suggest_personal_app();
-        let rate_limits = self.backend.activity().shared_rate_limits();
-        if rate_limits != self.shared_rate_limits_seen {
-            self.shared_rate_limits_seen = rate_limits;
-            self.shared_rate_limited_at = Some(Instant::now());
-        }
-        self.maybe_show_slow_banner(jiff::Timestamp::now());
 
-        // Not on a metered connection or without internet: the check waits
-        // for a connection that will do, and checking by hand still works.
-        if self.settings.check_for_updates
-            && !self.offline
-            && !self.downloads_wait()
-            && self
-                .last_update_check
-                .is_none_or(|at| at.elapsed() >= crate::updates::CHECK_INTERVAL)
-        {
-            self.check_for_updates(false);
-        }
-        // The step stays held while automatic updates are off, so turning
-        // them back on picks it up.
-        if !self.downloads_wait()
-            && self.update_offer() == Some(crate::updates::Offer::Automatic)
-            && matches!(self.update_download, crate::updates::DownloadState::Idle)
-            && let Some(step) = self.held_update.take()
-        {
-            self.take_update_step(step);
-        }
-
-        if self.is_connected() && !self.offline {
-            self.request_resume_track();
-            self.ensure_resume_context_loaded();
-        }
-
-        // The spinner appears once background work outlasts the quiet
-        // spell, even when nothing else repaints by then.
+        // The spinner appears once background daemon sync outlasts the quiet window.
         if let Some(remaining) = self
             .background_work_since()
             .into_iter()
@@ -4919,114 +4841,23 @@ impl App {
             ctx.request_repaint_after(remaining);
         }
 
-        if let Some(at) = self.library.playlists_retry_at {
-            if !self.is_connected() || self.offline {
-                self.library.playlists_retry_at = None;
-            } else if !self.network_reachable {
-                // The network coming back asks again.
-            } else if Instant::now() >= at {
-                self.load_playlists();
-            } else {
-                ctx.request_repaint_after(at - Instant::now());
-            }
-        }
-
-        if self.is_connected() && !self.offline {
-            self.poll_remote_if_due();
-            if let Some(due) = self.remote_recheck_at
-                && Instant::now() >= due
-            {
-                self.remote_recheck_at = None;
-                self.poll_remote(true);
-            }
-            if self
-                .remote_push_due()
-                .is_some_and(|due| Instant::now() >= due)
-            {
-                // A change Spotify pushed after a command's recheck was
-                // planned makes this read the confirming look.
-                if let (Some(recheck), Some(pushed)) =
-                    (self.remote_recheck_at, self.remote_pushed_at)
-                    && pushed + REMOTE_RECHECK >= recheck
-                {
-                    self.remote_recheck_at = None;
-                }
-                self.poll_remote(true);
-            }
-            let awaited = self.soloist_device_awaited();
-            let fresh = if self.soloist_device_retry_soon() {
-                SOLOIST_DEVICE_RETRY
-            } else {
-                DEVICES_FRESH
-            };
-            if (self.show_devices || awaited)
-                && !self.devices_loading
-                && self
-                    .devices_fetched_at
-                    .is_none_or(|at| at.elapsed() > fresh)
-            {
-                self.refresh_devices();
-            }
-            let playlist_open = self.settings.winamp_window && self.settings.playlist_open;
-            if (self.show_queue_panel || matches!(self.page(), Page::Queue) || playlist_open)
-                && !self.queue.is_loading()
-                && self
-                    .queue_fetched_at
-                    .is_none_or(|at| at.elapsed() > Duration::from_secs(20))
-            {
-                self.refresh_queue(false);
-            }
-            if self.show_friends_panel && !self.friends_in_flight {
-                match self.friends_fetched_at.map(|at| at.elapsed()) {
-                    Some(elapsed) if elapsed < FRIENDS_POLL => {
-                        ctx.request_repaint_after(FRIENDS_POLL - elapsed);
-                    }
-                    _ => self.refresh_friends(),
-                }
-            }
-            if let Some(due) = self.liked_recheck_at {
-                if Instant::now() >= due && !self.liked_songs.refreshing() {
-                    self.liked_recheck_at = None;
-                    self.refresh_liked_songs();
-                } else {
-                    ctx.request_repaint_after(
-                        due.saturating_duration_since(Instant::now())
-                            .max(Duration::from_millis(100)),
-                    );
-                }
-            }
-            if let Some(due) = self.queue_recheck_at {
-                if Instant::now() >= due {
-                    self.queue_recheck_at = None;
-                    self.refresh_queue(true);
-                } else {
-                    ctx.request_repaint_after(
-                        (due - Instant::now()).max(Duration::from_millis(50)),
-                    );
-                }
-            }
-            for (id, page) in &mut self.playlist_pages {
-                let Some(due) = page.snapshot_recheck_at else {
-                    continue;
-                };
-                if Instant::now() >= due {
-                    page.snapshot_recheck_at = None;
-                    self.backend.api(ApiRequest::Playlist {
-                        id: id.clone(),
-                        generation: page.generation,
-                    });
-                } else {
-                    ctx.request_repaint_after(due - Instant::now());
-                }
-            }
+        // `smoothied` pushes playback, queue, sync, and playlist updates over IPC;
+        // only fetch the device list on demand when the device picker opens.
+        if self.is_connected()
+            && !self.offline
+            && self.show_devices
+            && !self.devices_loading
+            && self
+                .devices_fetched_at
+                .is_none_or(|at| at.elapsed() > DEVICES_FRESH)
+        {
+            self.refresh_devices();
         }
 
         if let Some(typed) = self.search.typed_at {
             if typed.elapsed() >= SEARCH_DEBOUNCE {
                 self.search.typed_at = None;
                 let query = self.search.query.trim().to_string();
-                // A pasted link waits for Enter rather than being searched
-                // for as words.
                 if crate::link::parse(&query).is_none() {
                     self.run_typed_search(query);
                 }
@@ -5043,24 +4874,8 @@ impl App {
         } else {
             self.eviction_owed = true;
         }
-        self.sync_skin(ctx);
-        self.retry_lyrics_when_due(Instant::now());
-        if let Some(at) = self.lyrics_retry_at {
-            ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
-        }
-        if let Some(at) = self.retry_user_names_when_due(Instant::now()) {
-            ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
-        }
         if self.settings_dirty && self.last_settings_save.elapsed() > SAVE_SETTLE {
             self.save_settings();
-        }
-        // The resume point moves while music plays, and nothing else marks the
-        // session for saving then. Refresh it now and again so a session that
-        // ends without a goodbye (a shutdown, a crash) resumes close by.
-        if self.now_playing().is_some_and(|now| now.playing)
-            && self.last_session_save.elapsed() > SESSION_REFRESH
-        {
-            self.session_dirty = true;
         }
         if self.session_dirty && self.last_session_save.elapsed() > SAVE_SETTLE {
             self.save_session();
@@ -8833,7 +8648,7 @@ impl App {
                 }
             }
             ApiResponse::PlaybackState { seq, result } => {
-                if seq != self.remote_poll_seq {
+                if seq != 0 && seq != self.remote_poll_seq {
                     // An older poll finishing late describes the past.
                     return;
                 }
@@ -8934,48 +8749,20 @@ impl App {
                     Err(error) => log::debug!("playback state unavailable: {error}"),
                 }
             }
-            ApiResponse::Queue { seq, mut result } => {
-                if seq != self.queue_seq {
+            ApiResponse::Queue { seq, result } => {
+                if seq != 0 && seq != self.queue_seq {
                     // A newer request supersedes this response.
                     return;
                 }
-                if let Ok(fetched) = &mut result {
-                    self.drop_queue_padding(fetched);
-                }
-                // Partial reads and read failures must preserve optimistic
-                // additions while Spotify is still accepting their writes.
-                let writing_queue = self
-                    .pending_queue_batches
-                    .values()
-                    .any(|target| *target == self.target());
-                if writing_queue
-                    || result
-                        .as_ref()
-                        .is_ok_and(|fetched| self.queue_fetch_is_stale(fetched))
-                {
-                    // Keep the optimistic queue and retry after a stale
-                    // response. Accept Spotify's state after the retry limit.
-                    self.queue_stale_retries = self.queue_stale_retries.saturating_add(1);
-                    self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
-                    return;
-                }
+                // `smoothied` is the single source of truth for the layered queue;
+                // accept daemon pushes and replies directly without stale-retry loops.
                 self.queue_stale_retries = 0;
-                if result.is_ok() {
-                    self.queue_cleared = None;
-                    self.queue_shuffle_pending = None;
-                    self.queue_reorder_pending = None;
-                    self.queue_removed = None;
-                }
+                self.queue_recheck_at = None;
+                self.queue_cleared = None;
+                self.queue_shuffle_pending = None;
+                self.queue_reorder_pending = None;
+                self.queue_removed = None;
                 self.queue = Loadable::from_result(result);
-                self.reconcile_pending_queue();
-                if let Some(queue) = self.queue.get() {
-                    let uris: Vec<String> = queue
-                        .queue
-                        .iter()
-                        .map(|item| item.uri().to_string())
-                        .collect();
-                    self.request_contains(uris);
-                }
             }
             ApiResponse::RecentlyPlayed {
                 who,
@@ -9237,7 +9024,7 @@ impl App {
             // the later page on its way is taken, and only once.
             ApiResponse::MyPlaylists {
                 offset, generation, ..
-            } if generation != self.library.playlists_generation
+            } if (generation != 0 && generation != self.library.playlists_generation)
                 || (offset > 0 && self.library.playlists_asked != Some(offset)) => {}
             ApiResponse::MyPlaylists { offset, result, .. } => match result {
                 Ok(page) => {
@@ -14167,24 +13954,7 @@ impl App {
                     self.refresh_queue(true);
                 }
             }
-            Action::ToggleLyricsPanel => {
-                self.leave_lyrics_fullscreen(ctx);
-                self.show_lyrics_panel = !self.show_lyrics_panel;
-                if self.show_lyrics_panel {
-                    self.show_queue_panel = false;
-                    self.show_friends_panel = false;
-                    self.lyrics_following = true;
-                    self.request_lyrics();
-                }
-            }
-            Action::ToggleFriendsPanel => {
-                self.show_friends_panel = !self.show_friends_panel;
-                if self.show_friends_panel {
-                    self.show_queue_panel = false;
-                    self.show_lyrics_panel = false;
-                    self.refresh_friends();
-                }
-            }
+            Action::ToggleLyricsPanel | Action::ToggleFriendsPanel => {}
             Action::SetLyricsFullscreen(fullscreen) => {
                 if fullscreen && self.lyrics_fullscreen.is_none() {
                     self.lyrics_fullscreen =
@@ -14632,35 +14402,7 @@ impl App {
                     runtime.input(view, input, modifiers, std::time::Instant::now());
                 }
             }
-            Action::ToggleWinampWindow => {
-                // One window at a time: this one closes and the loop in
-                // `main` opens the other kind where each was last.
-                let keep_skin = std::mem::take(&mut self.keep_skin);
-                if !self.settings.winamp_window && self.settings.random_skin && !keep_skin {
-                    self.winamp.poll_choices();
-                    self.winamp.refresh_choices(&self.dirs.skins_dir(), ctx);
-                    // Until the first listing is back the skin stays as it is.
-                    if self.winamp.choices_known() {
-                        let candidates: Vec<Option<String>> = std::iter::once(None)
-                            .chain(
-                                self.winamp
-                                    .choices
-                                    .iter()
-                                    .map(|choice| Some(choice.name.clone())),
-                            )
-                            .collect();
-                        self.settings.skin = crate::winamp::pick_another(
-                            &candidates,
-                            &self.settings.skin,
-                            &mut rand::rng(),
-                        );
-                    }
-                }
-                self.settings.winamp_window = !self.settings.winamp_window;
-                self.settings_dirty = true;
-                self.switch_intent = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+            Action::ToggleWinampWindow => {}
             Action::SetSkin(name) => {
                 self.settings.skin = name;
                 self.settings.random_skin = false;
@@ -14819,15 +14561,7 @@ impl App {
             // The same request the window's own close button makes, so the
             // close-to-tray setting decides what follows.
             Action::CloseWindow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Action::CyclePlayerBarVis => {
-                self.settings.player_bar_vis = self.settings.player_bar_vis.next();
-                self.settings_dirty = true;
-            }
-            Action::CycleVisualiser => {
-                self.settings.vis = self.settings.vis.next();
-                self.settings_dirty = true;
-                self.winamp.analyser.reset();
-            }
+            Action::CyclePlayerBarVis | Action::CycleVisualiser => {}
             Action::SetVisualiser(mode) => {
                 if self.settings.vis != mode {
                     self.settings.vis = mode;

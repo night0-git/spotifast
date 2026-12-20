@@ -1111,41 +1111,45 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
                 .collect(),
         });
     }
-    if theme::icon_button(
-        ui,
-        Icon::Mic,
-        18.0,
-        if app.show_lyrics_panel {
-            palette.accent
-        } else {
-            palette.secondary
-        },
-        palette.text,
-        &gettext(app.locale, "Lyrics"),
-    )
-    .clicked()
-    {
-        app.actions.push(Action::ToggleLyricsPanel);
-    }
-    // The Listening activity button is the first to go in a narrow window,
-    // so it never crowds the transport.
-    let left = ui.min_rect().left() - ui.spacing().item_spacing.x - (18.0 + theme::ICON_BUTTON_PAD);
-    if left - transport_right >= TRANSPORT_GAP
+    const SHOW_LYRICS_BUTTON: bool = false;
+    const SHOW_FRIENDS_BUTTON: bool = false;
+    if SHOW_LYRICS_BUTTON
         && theme::icon_button(
             ui,
-            Icon::Users,
+            Icon::Mic,
             18.0,
-            if app.show_friends_panel {
+            if app.show_lyrics_panel {
                 palette.accent
             } else {
                 palette.secondary
             },
             palette.text,
-            &gettext(app.locale, "Listening activity"),
+            &gettext(app.locale, "Lyrics"),
         )
         .clicked()
     {
-        app.actions.push(Action::ToggleFriendsPanel);
+        app.actions.push(Action::ToggleLyricsPanel);
+    }
+    if SHOW_FRIENDS_BUTTON {
+        let left =
+            ui.min_rect().left() - ui.spacing().item_spacing.x - (18.0 + theme::ICON_BUTTON_PAD);
+        if left - transport_right >= TRANSPORT_GAP
+            && theme::icon_button(
+                ui,
+                Icon::Users,
+                18.0,
+                if app.show_friends_panel {
+                    palette.accent
+                } else {
+                    palette.secondary
+                },
+                palette.text,
+                &gettext(app.locale, "Listening activity"),
+            )
+            .clicked()
+        {
+            app.actions.push(Action::ToggleFriendsPanel);
+        }
     }
     stream_badge(app, ui, now, transport_right);
 }

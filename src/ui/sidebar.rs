@@ -9,6 +9,10 @@ use crate::model::{Action, Dialog, DragEntry, DragTrack, Loadable, Page};
 use crate::settings::{LIKED_SONGS_KEY, LibraryShelf as Filter, LibrarySort};
 use crate::theme::{self, Icon, Palette};
 
+/// Temporarily hides catalog shelves (`Home`, `Albums`, `Artists`, `Podcasts`) until
+/// backed by `daemon::utilities`.
+const SHOW_VANILLA_CATALOG: bool = false;
+
 const DEFAULT_ROW_HEIGHT: f32 = 60.0;
 const COMPACT_ROW_HEIGHT: f32 = 32.0;
 
@@ -1025,16 +1029,28 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
     let page = app.page().clone();
     let locale = app.locale;
     ui.add_space(4.0);
+    if SHOW_VANILLA_CATALOG
+        && nav_row(
+            ui,
+            &palette,
+            Icon::House,
+            &gettext(locale, "Home"),
+            page == Page::Home,
+        )
+        .clicked()
+    {
+        app.actions.push(Action::Open(Page::Home));
+    }
     if nav_row(
         ui,
         &palette,
-        Icon::House,
-        &gettext(locale, "Home"),
-        page == Page::Home,
+        Icon::ListMusic,
+        &gettext(locale, "Queue"),
+        page == Page::Queue,
     )
     .clicked()
     {
-        app.actions.push(Action::Open(Page::Home));
+        app.actions.push(Action::Open(Page::Queue));
     }
     if nav_row(
         ui,
@@ -1056,9 +1072,6 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
     ui.add_space(10.0);
 
     let filter_id = egui::Id::unique("sidebar-filter");
-    let mut filter = ui
-        .data(|data| data.get_temp::<Filter>(filter_id))
-        .unwrap_or_default();
     let show_search_id = egui::Id::unique("sidebar-show-search");
     let mut show_search = ui
         .data(|data| data.get_temp::<bool>(show_search_id))
@@ -1153,19 +1166,27 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
     });
     ui.add_space(6.0);
 
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        for (value, label) in [
-            (Filter::Playlists, gettext(locale, "Playlists")),
-            (Filter::Albums, gettext(locale, "Albums")),
-            (Filter::Artists, gettext(locale, "Artists")),
-            (Filter::Podcasts, gettext(locale, "Podcasts")),
-        ] {
-            if theme::soft_button(ui, &palette, None, &label, filter == value).clicked() {
-                filter = value;
+    let mut filter = if SHOW_VANILLA_CATALOG {
+        ui.data(|data| data.get_temp::<Filter>(filter_id))
+            .unwrap_or_default()
+    } else {
+        Filter::Playlists
+    };
+    if SHOW_VANILLA_CATALOG {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for (value, label) in [
+                (Filter::Playlists, gettext(locale, "Playlists")),
+                (Filter::Albums, gettext(locale, "Albums")),
+                (Filter::Artists, gettext(locale, "Artists")),
+                (Filter::Podcasts, gettext(locale, "Podcasts")),
+            ] {
+                if theme::soft_button(ui, &palette, None, &label, filter == value).clicked() {
+                    filter = value;
+                }
             }
-        }
-    });
+        });
+    }
     let sort = selected_sort(app, filter);
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {

@@ -2,7 +2,7 @@
 //! `Backend` seam to `smoothied` over `crates/protocol`.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use protocol::{
     ClientError, Command as ProtoCmd, ConnectOptions, ContextUri, DaemonClient, DaemonHandle,
@@ -30,15 +30,14 @@ use crate::player::{LocalState, LocalTrack, Playback, PlayerCommand, RepeatMode}
 const CLIENT_NAME: &str = "spotifast";
 const QUEUE_SLICE_LIMIT: usize = 200;
 const SEARCH_LIMIT: usize = 50;
-const OAUTH_POLL_INTERVAL: Duration = Duration::from_secs(1);
-const OAUTH_POLL_MAX_ATTEMPTS: usize = 180;
 const PLACEHOLDER_USER_ID: &str = "smoothie-user";
 
 pub(crate) struct SmoothieWorker {
     dirs: AppDirs,
     activity: Arc<NetActivity>,
     event_tx: std::sync::mpsc::Sender<Event>,
-    waker: Waker,
+    waker: Option<Waker>,
+    endpoint_override: Option<protocol::Endpoint>,
     session: Option<DaemonHandle>,
     ipc_events: Option<EventStream>,
     last_playback: Option<ProtoPlayback>,
@@ -65,7 +64,8 @@ impl SmoothieWorker {
             dirs,
             activity,
             event_tx,
-            waker,
+            waker: Some(waker),
+            endpoint_override: None,
             session: None,
             ipc_events: None,
             last_playback: None,
@@ -83,7 +83,9 @@ impl SmoothieWorker {
 
     fn emit(&self, event: Event) {
         let _ = self.event_tx.send(event);
-        self.waker.wake();
+        if let Some(waker) = &self.waker {
+            waker.wake();
+        }
     }
 
     pub(crate) async fn run(&mut self, mut command_rx: mpsc::UnboundedReceiver<Command>, connect_on_start: bool) {
@@ -122,7 +124,17 @@ impl SmoothieWorker {
 
     async fn connect_daemon(&mut self) {
         self.emit(Event::Auth(AuthStatus::Connecting));
-        let opts = ConnectOptions::new(default_endpoint(), false, CLIENT_NAME);
+        let mut opts = match &self.endpoint_override {
+            Some(ep) => {
+                let mut o = ConnectOptions::new(ep.clone(), true, CLIENT_NAME);
+                o.auto_spawn = false;
+                o
+            }
+            None => ConnectOptions::new(default_endpoint(), false, CLIENT_NAME),
+        };
+        if self.endpoint_override.is_some() {
+            opts.auto_spawn = false;
+        }
         match DaemonClient::connect_or_spawn(&opts).await {
             Ok(client) => {
                 let (handle, event_stream) = client.split();
@@ -171,7 +183,8 @@ impl SmoothieWorker {
 
         if let Some(session) = self.session.clone() {
             self.refresh_playlists(&session, 0).await;
-            self.refresh_queue(&session, self.queue_seq).await;
+            // `seq == 0` marks an authoritative daemon push accepted directly by `App`.
+            self.refresh_queue(&session, 0).await;
         }
     }
 
@@ -199,6 +212,11 @@ impl SmoothieWorker {
         }
         let local = playback_state_to_local_state(pb, self.track_seq, self.seek_seq);
         self.emit(Event::Local(Box::new(local)));
+        let remote = playback_state_to_remote_state(pb, &self.last_devices);
+        self.emit(Event::Api(Box::new(ApiResponse::PlaybackState {
+            seq: 0,
+            result: Ok(Some(remote)),
+        })));
     }
 
     async fn handle_daemon_event(&mut self, event: ProtoEvent) {
@@ -231,8 +249,7 @@ impl SmoothieWorker {
             ProtoEvent::QueueChanged(summary) => {
                 self.last_queue_current = summary.current;
                 if let Some(session) = self.session.clone() {
-                    self.queue_seq = self.queue_seq.saturating_add(1);
-                    self.refresh_queue(&session, self.queue_seq).await;
+                    self.refresh_queue(&session, 0).await;
                 }
             }
             ProtoEvent::LibrarySyncProgress(state) => {
@@ -259,8 +276,17 @@ impl SmoothieWorker {
                     }
                     return;
                 }
-                if code == NoticeCode::AuthRequired {
-                    self.emit(Event::Auth(AuthStatus::SignedOut));
+                if code == NoticeCode::AuthRequired && level == NoticeLevel::Info {
+                    self.emit(Event::Auth(AuthStatus::Connected {
+                        username: PLACEHOLDER_USER_ID.to_owned(),
+                    }));
+                    self.emit(Event::Api(Box::new(ApiResponse::Me(Ok(
+                        placeholder_user(),
+                    )))));
+                    return;
+                }
+                if code == NoticeCode::AuthRequired && level == NoticeLevel::Error {
+                    self.emit(Event::Auth(AuthStatus::Failed(message.clone())));
                 }
                 if matches!(level, NoticeLevel::Warning | NoticeLevel::Error) {
                     self.emit(Event::Error(message));
@@ -271,7 +297,7 @@ impl SmoothieWorker {
 
     async fn handle_command(&mut self, command: Command) {
         match command {
-            Command::SignIn { .. } => self.handle_sign_in().await,
+            Command::SignIn { client_id, .. } => self.handle_sign_in(client_id).await,
             Command::CancelSignIn => {
                 self.emit(Event::Auth(AuthStatus::SignedOut));
             }
@@ -380,39 +406,20 @@ impl SmoothieWorker {
         }
     }
 
-    async fn handle_sign_in(&mut self) {
+    async fn handle_sign_in(&mut self, client_id: Option<String>) {
         let Some(session) = self.ensure_session().await else {
             return;
         };
-        match session.request(ProtoCmd::StartOAuthLogin).await {
+        match session
+            .request(ProtoCmd::StartOAuthLogin {
+                client_id,
+                redirect_uri: None,
+            })
+            .await
+        {
             Ok((_, ResponseData::OAuthUrl { url })) => {
                 let _ = open::that(&url);
                 self.emit(Event::Auth(AuthStatus::WaitingForBrowser { url }));
-                let poll_session = session.clone();
-                let event_tx = self.event_tx.clone();
-                let waker = self.waker.clone();
-                tokio::spawn(async move {
-                    for _ in 0..OAUTH_POLL_MAX_ATTEMPTS {
-                        tokio::time::sleep(OAUTH_POLL_INTERVAL).await;
-                        match poll_session.request(ProtoCmd::GetHealthAndTelemetry).await {
-                            Ok((_, ResponseData::Health(health))) if health.oauth_authenticated => {
-                                let _ = event_tx.send(Event::Auth(AuthStatus::Connected {
-                                    username: PLACEHOLDER_USER_ID.to_owned(),
-                                }));
-                                let _ = event_tx.send(Event::Api(Box::new(ApiResponse::Me(Ok(
-                                    placeholder_user(),
-                                )))));
-                                waker.wake();
-                                let _ = poll_session
-                                    .request(ProtoCmd::TriggerLibrarySync { force_full: false })
-                                    .await;
-                                break;
-                            }
-                            Ok(_) => {}
-                            Err(_) => break,
-                        }
-                    }
-                });
             }
             Ok(_) => {
                 self.emit(Event::Auth(AuthStatus::Connected {
@@ -1118,11 +1125,35 @@ pub(crate) fn device_info_to_device(info: &DeviceInfo) -> Device {
     }
 }
 
-pub(crate) fn playback_state_to_local_state(
+pub fn playback_state_to_local_state(
     pb: &ProtoPlayback,
     track_seq: u64,
     seek_seq: u64,
 ) -> LocalState {
+    if !pb.is_local_active {
+        return LocalState {
+            playback: Playback::Stopped,
+            track: None,
+            position_ms: 0,
+            position_at: None,
+            volume: pct_to_u16_volume(pb.volume_pct),
+            shuffle: pb.shuffle,
+            repeat: repeat_from_protocol(pb.repeat),
+            connected: true,
+            username: PLACEHOLDER_USER_ID.to_owned(),
+            active_client: pb
+                .active_device_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned())
+                .unwrap_or_default(),
+            error: None,
+            seek_sequence: seek_seq,
+            loading: false,
+            loading_uri: None,
+            track_sequence: track_seq,
+            replay_pending: false,
+        };
+    }
     let playback = match pb.status {
         PlaybackStatus::Idle => Playback::Stopped,
         PlaybackStatus::Buffering => Playback::Loading,
@@ -1158,15 +1189,28 @@ pub(crate) fn playback_state_to_local_state(
     }
 }
 
-pub(crate) fn playback_state_to_remote_state(
+pub fn playback_state_to_remote_state(
     pb: &ProtoPlayback,
     devices: &[Device],
 ) -> UiPlaybackState {
-    let active_device = pb.active_device_id.as_ref().and_then(|id| {
+    let active_device = pb.active_device_id.as_ref().map(|id| {
         devices
             .iter()
             .find(|d| d.id.as_deref() == Some(id.as_str()))
             .cloned()
+            .unwrap_or_else(|| Device {
+                id: Some(id.as_str().to_owned()),
+                name: if pb.is_local_active {
+                    "Smoothie".to_owned()
+                } else {
+                    id.as_str().to_owned()
+                },
+                is_active: true,
+                is_restricted: false,
+                volume_percent: Some(pb.volume_pct),
+                supports_volume: Some(true),
+                kind: "Computer".to_owned(),
+            })
     });
     let playing = pb.status == PlaybackStatus::Playing;
     let (progress_ms, _) = pb
@@ -1192,7 +1236,7 @@ pub(crate) fn playback_state_to_remote_state(
     }
 }
 
-pub(crate) fn queue_slice_to_queue(current: Option<&TrackSummary>, slice: &QueueSlice) -> Queue {
+pub fn queue_slice_to_queue(current: Option<&TrackSummary>, slice: &QueueSlice) -> Queue {
     Queue {
         currently_playing: current.map(|t| PlayableItem::Track(track_summary_to_track(t))),
         queue: slice
@@ -1224,4 +1268,33 @@ fn client_error_to_api_error(err: &ClientError) -> ApiError {
         },
         other => ApiError::Network(other.to_string()),
     }
+}
+
+/// Runs the Smoothie IPC bridge headlessly against an explicit `Endpoint` (used by
+/// integration tests without opening a GUI window or spawning an external daemon).
+pub async fn run_headless_bridge(
+    endpoint: protocol::Endpoint,
+    command_rx: mpsc::UnboundedReceiver<Command>,
+    event_tx: std::sync::mpsc::Sender<Event>,
+) {
+    let mut worker = SmoothieWorker {
+        dirs: AppDirs::installed(),
+        activity: Arc::new(NetActivity::default()),
+        event_tx,
+        waker: None,
+        endpoint_override: Some(endpoint),
+        session: None,
+        ipc_events: None,
+        last_playback: None,
+        last_sync: SyncState::Detached,
+        last_health: None,
+        last_queue_current: None,
+        last_devices: Vec::new(),
+        playlists_cache: Vec::new(),
+        track_seq: 0,
+        seek_seq: 0,
+        last_track_uri: None,
+        queue_seq: 0,
+    };
+    worker.run(command_rx, true).await;
 }

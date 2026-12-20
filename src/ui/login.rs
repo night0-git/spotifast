@@ -24,22 +24,8 @@ const GUTTER: f32 = 40.0;
 /// whenever Spotify turned one down. Someone signing in again with their
 /// app sees the button, and can still open the steps. Decided once, so the
 /// card does not change shape as a Client ID is typed.
-fn show_steps(app: &App, ctx: &egui::Context) -> bool {
-    if matches!(
-        app.auth,
-        AuthStatus::Refused(problem) if problem != SignInProblem::Expired
-    ) {
-        return true;
-    }
-    let id = egui::Id::unique(STEPS_OPEN);
-    ctx.data_mut(|data| {
-        *data.get_temp_mut_or_insert_with(id, || {
-            !app.settings
-                .web_client_id
-                .as_deref()
-                .is_some_and(crate::auth::looks_like_client_id)
-        })
-    })
+fn show_steps(_app: &App, _ctx: &egui::Context) -> bool {
+    false
 }
 
 const STEPS_OPEN: &str = "login-steps-open";
@@ -209,7 +195,7 @@ fn sign_in_column(app: &mut App, ui: &mut egui::Ui, connecting: bool, beside: Op
     ui.add_space(6.0);
     theme::text(
         ui,
-        "Spotifast",
+        "Smoothie",
         theme::bold(if steps { 26.0 } else { 30.0 }),
         palette.text,
     );
@@ -298,46 +284,19 @@ fn sign_in_column(app: &mut App, ui: &mut egui::Ui, connecting: bool, beside: Op
                 wrapped(ui, problem, theme::regular(13.0), palette.danger);
                 ui.add_space(4.0);
             }
-            client_id_field(app, ui);
-            ui.add_space(4.0);
-            let ready = app
-                .settings
-                .web_client_id
-                .as_deref()
-                .is_some_and(crate::auth::looks_like_client_id);
-            if ui
-                .add_enabled_ui(ready, |ui| {
-                    big_button(ui, app, &gettext(locale, "Sign in with Spotify"))
-                })
-                .inner
-            {
+            if big_button(ui, app, &gettext(locale, "Sign in with Spotify")) {
                 app.actions.push(Action::SignIn);
             }
             ui.add_space(10.0);
             wrapped(
                 ui,
-                gettext(
-                    locale,
-                    "Sign in through your browser. Spotifast never sees your password. Local playback needs Spotify Premium.",
-                ),
+                "Sign in through your browser via smoothied (configured with SPOTIFY_CLIENT_ID).",
                 theme::regular(12.5),
                 palette.secondary,
             );
-            if !steps {
-                ui.add_space(4.0);
-                if theme::link(
-                    ui,
-                    gettext(locale, "How to register Spotifast"),
-                    theme::regular(13.0),
-                    palette.secondary,
-                )
-                .clicked()
-                {
-                    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(STEPS_OPEN), true));
-                }
-            }
         }
     }
+    return;
     // Waiting for Soloist is brief, and the app opens by itself if it isn't.
     if app.is_connected() && app.soloist_waiting() {
         return;
