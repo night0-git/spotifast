@@ -390,6 +390,7 @@ async fn bridge_translates_commands_surfaces_errors_and_recovers_on_resync_notic
     cmd_tx
         .send(Command::Player(PlayerCommand::Load(LoadSpec {
             context_uri: Some("spotify:playlist:pl_1".to_owned()),
+            offset_uri: Some("spotify:track:t2".to_owned()),
             offset_index: Some(0),
             ..LoadSpec::default()
         })))
@@ -451,7 +452,13 @@ async fn bridge_translates_commands_surfaces_errors_and_recovers_on_resync_notic
     assert!(recorded.iter().any(|c| matches!(c, ProtoCmd::Next)));
     assert!(recorded.iter().any(|c| matches!(c, ProtoCmd::Seek { position_ms: 15_000 })));
     assert!(recorded.iter().any(|c| matches!(c, ProtoCmd::ClaimLocal)));
-    assert!(recorded.iter().any(|c| matches!(c, ProtoCmd::PlayContext { .. })));
+    assert!(recorded.iter().any(|c| matches!(
+        c,
+        ProtoCmd::PlayContext {
+            offset: Some(protocol::Offset::Uri(uri)),
+            ..
+        } if uri.as_str() == "spotify:track:t2"
+    )));
     assert!(recorded.iter().any(|c| matches!(c, ProtoCmd::ListDevices)));
     assert!(recorded.iter().any(|c| matches!(c, ProtoCmd::ListPlaylists)));
     assert!(recorded.iter().any(|c| matches!(c, ProtoCmd::GetPlaylistTracks { .. })));

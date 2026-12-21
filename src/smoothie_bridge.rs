@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use protocol::{
     ClientError, Command as ProtoCmd, CommandEgress, ConnectOptions, ContextUri, DaemonClient,
     DaemonHandle, DaemonSnapshot, DeviceId, DeviceInfo, Event as ProtoEvent, EventStream,
-    HealthTelemetry, IpcError, LibrarySyncPhase, NoticeCode, NoticeLevel,
+    HealthTelemetry, IpcError, LibrarySyncPhase, NoticeCode, NoticeLevel, Offset,
     PlaybackState as ProtoPlayback, PlaybackStatus, PlaylistId, PlaylistSummary, PositionAnchor,
     QueueSlice, RepeatMode as ProtoRepeat, ResponseData, SyncState, TrackSummary, TrackUri,
     default_endpoint,
@@ -492,7 +492,9 @@ impl SmoothieWorker {
             .await
         {
             Ok((_, ResponseData::OAuthUrl { url })) => {
-                let _ = open::that(&url);
+                if self.endpoint_override.is_none() {
+                    let _ = open::that(&url);
+                }
                 self.emit(Event::Auth(AuthStatus::WaitingForBrowser { url }));
             }
             Ok(_) => {
@@ -558,9 +560,13 @@ impl SmoothieWorker {
             PlayerCommand::Transfer => ProtoCmd::ClaimLocal,
             PlayerCommand::Load(spec) => {
                 if let Some(ctx) = spec.context_uri {
+                    let offset = spec
+                        .offset_uri
+                        .map(|uri| Offset::Uri(TrackUri::from(uri)))
+                        .or_else(|| spec.offset_index.map(|i| Offset::Position(i as usize)));
                     ProtoCmd::PlayContext {
                         context_uri: ContextUri::from(ctx),
-                        offset: spec.offset_index.map(|i| i as usize),
+                        offset,
                         position_ms: u64::from(spec.position_ms),
                         resume_saved: false,
                         apply_saved_prefs: true,
@@ -1232,9 +1238,13 @@ impl SmoothieWorker {
 
 fn play_request_to_proto(req: PlayRequest) -> Option<ProtoCmd> {
     if let Some(ctx) = req.context_uri {
+        let offset = req
+            .offset_uri
+            .map(|uri| Offset::Uri(TrackUri::from(uri)))
+            .or_else(|| req.offset_position.map(|i| Offset::Position(i as usize)));
         Some(ProtoCmd::PlayContext {
             context_uri: ContextUri::from(ctx),
-            offset: req.offset_position.map(|i| i as usize),
+            offset,
             position_ms: u64::from(req.position_ms),
             resume_saved: false,
             apply_saved_prefs: true,
