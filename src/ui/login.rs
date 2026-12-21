@@ -284,13 +284,15 @@ fn sign_in_column(app: &mut App, ui: &mut egui::Ui, connecting: bool, beside: Op
                 wrapped(ui, problem, theme::regular(13.0), palette.danger);
                 ui.add_space(4.0);
             }
+            client_id_field(app, ui);
+            ui.add_space(10.0);
             if big_button(ui, app, &gettext(locale, "Sign in with Spotify")) {
                 app.actions.push(Action::SignIn);
             }
             ui.add_space(10.0);
             wrapped(
                 ui,
-                "Sign in through your browser via smoothied (configured with SPOTIFY_CLIENT_ID).",
+                "Sign in through your browser via smoothied (uses Client ID above or SPOTIFY_CLIENT_ID).",
                 theme::regular(12.5),
                 palette.secondary,
             );
