@@ -5,19 +5,21 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use protocol::{
-    ClientError, Command as ProtoCmd, CommandEgress, ConnectOptions, ContextUri, DaemonClient,
-    DaemonHandle, DaemonSnapshot, DeviceId, DeviceInfo, Event as ProtoEvent, EventStream,
-    HealthTelemetry, IpcError, LibrarySyncPhase, NoticeCode, NoticeLevel, Offset,
-    PlaybackState as ProtoPlayback, PlaybackStatus, PlaylistId, PlaylistSummary, PositionAnchor,
-    QueueSlice, RepeatMode as ProtoRepeat, ResponseData, SyncState, TrackSummary, TrackUri,
-    default_endpoint,
+    AlbumDetail, AlbumId, AlbumSummary, ArtistId, ArtistSummary, AudioQuality,
+    CatalogSearchResults, ClientError, Command as ProtoCmd, CommandEgress, ConnectOptions,
+    ContextUri, DaemonClient, DaemonHandle, DaemonSnapshot, DeviceId, DeviceInfo,
+    Event as ProtoEvent, EventStream, HealthTelemetry, IpcError, LibrarySyncPhase, LyricsResult,
+    NoticeCode, NoticeLevel, Offset, PlaybackState as ProtoPlayback, PlaybackStatus,
+    PlaylistDetail, PlaylistId, PlaylistSummary, PositionAnchor, QueueSlice,
+    RepeatMode as ProtoRepeat, ResponseData, SyncState, TopTimeRange, TrackSummary, TrackUri,
+    UserProfile, default_endpoint,
 };
 use tokio::sync::mpsc;
 
 use crate::api::models::{
-    Album, ArtistRef, Context, CursorPage, Device, ExternalIds, Image, LinkedTrack, Owner, Page,
-    PlayableItem, PlaybackState as UiPlaybackState, Playlist, PlaylistItem, Queue, SearchResults,
-    Track, TrackCount, User,
+    Album, Artist, ArtistRef, Context, CursorPage, Cursors, Device, ExternalIds, Image,
+    LinkedTrack, Owner, Page, PlayHistory, PlayableItem, PlaybackState as UiPlaybackState,
+    Playlist, PlaylistItem, Queue, SavedAlbum, SavedTrack, SearchResults, Track, TrackCount, User,
 };
 use crate::api::{ApiError, NetActivity, PlayRequest};
 use crate::backend::{
@@ -25,6 +27,8 @@ use crate::backend::{
     PLAYLIST_PAGE_SIZE, RemoteAction, Waker, autostart,
 };
 use crate::images::ArtLoader;
+use crate::lyrics::{Line as LyricLine, Lyrics as UiLyrics};
+use crate::model::TopPeriod;
 use crate::paths::AppDirs;
 use crate::player::{LocalState, LocalTrack, Playback, PlayerCommand, RepeatMode};
 
@@ -32,6 +36,43 @@ const CLIENT_NAME: &str = "spotifast";
 const QUEUE_SLICE_LIMIT: usize = 200;
 const SEARCH_LIMIT: usize = 50;
 const PLACEHOLDER_USER_ID: &str = "smoothie-user";
+
+#[derive(Clone)]
+struct Emitter {
+    event_tx: std::sync::mpsc::Sender<Event>,
+    waker: Option<Waker>,
+    activity: Arc<NetActivity>,
+}
+
+impl Emitter {
+    fn emit(&self, event: Event) {
+        let _ = self.event_tx.send(event);
+        if let Some(waker) = &self.waker {
+            waker.wake();
+        }
+    }
+
+    async fn request(
+        &self,
+        session: &DaemonHandle,
+        cmd: ProtoCmd,
+        local_active: bool,
+    ) -> Result<(u64, ResponseData), ClientError> {
+        let track_activity = match cmd.egress() {
+            CommandEgress::LocalOnly => false,
+            CommandEgress::RouteDependent => !local_active,
+            CommandEgress::Network => true,
+        };
+        if track_activity {
+            self.activity.begin();
+        }
+        let res = session.request(cmd).await;
+        if track_activity {
+            self.activity.end();
+        }
+        res
+    }
+}
 
 pub(crate) struct SmoothieWorker {
     dirs: AppDirs,
@@ -44,6 +85,7 @@ pub(crate) struct SmoothieWorker {
     last_playback: Option<ProtoPlayback>,
     last_sync: SyncState,
     last_health: Option<HealthTelemetry>,
+    user_profile: Option<UserProfile>,
     local_ready: bool,
     local_device_id: Option<String>,
     last_queue_current: Option<TrackSummary>,
@@ -74,6 +116,7 @@ impl SmoothieWorker {
             last_playback: None,
             last_sync: SyncState::Detached,
             last_health: None,
+            user_profile: None,
             local_ready: false,
             local_device_id: None,
             last_queue_current: None,
@@ -83,6 +126,14 @@ impl SmoothieWorker {
             seek_seq: 0,
             last_track_uri: None,
             queue_seq: 0,
+        }
+    }
+
+    fn emitter(&self) -> Emitter {
+        Emitter {
+            event_tx: self.event_tx.clone(),
+            waker: self.waker.clone(),
+            activity: Arc::clone(&self.activity),
         }
     }
 
@@ -103,7 +154,10 @@ impl SmoothieWorker {
                 tokio::select! {
                     cmd = command_rx.recv() => {
                         match cmd {
-                            Some(Command::Shutdown) | None => break,
+                            Some(Command::Shutdown) | None => {
+                                self.shutdown_daemon_if_owned().await;
+                                break;
+                            }
                             Some(cmd) => self.handle_command(cmd).await,
                         }
                     }
@@ -123,10 +177,25 @@ impl SmoothieWorker {
                 }
             } else {
                 match command_rx.recv().await {
-                    Some(Command::Shutdown) | None => break,
+                    Some(Command::Shutdown) | None => {
+                        self.shutdown_daemon_if_owned().await;
+                        break;
+                    }
                     Some(cmd) => self.handle_command(cmd).await,
                 }
             }
+        }
+    }
+
+    async fn shutdown_daemon_if_owned(&self) {
+        if self.endpoint_override.is_none()
+            && let Some(session) = &self.session
+        {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                session.request(ProtoCmd::ShutdownDaemon),
+            )
+            .await;
         }
     }
 
@@ -168,13 +237,22 @@ impl SmoothieWorker {
         self.activity
             .set_busy(snapshot.library_sync.phase == LibrarySyncPhase::Running);
 
+        if let Some(profile) = snapshot.user_profile.clone() {
+            self.user_profile = Some(profile);
+        }
+
         if snapshot.health.oauth_authenticated || snapshot.playlist_count > 0 {
-            self.emit(Event::Auth(AuthStatus::Connected {
-                username: PLACEHOLDER_USER_ID.to_owned(),
-            }));
-            self.emit(Event::Api(Box::new(ApiResponse::Me(Ok(
-                placeholder_user(),
-            )))));
+            let user = self
+                .user_profile
+                .as_ref()
+                .map(user_profile_to_user)
+                .unwrap_or_else(placeholder_user);
+            let username = user
+                .display_name
+                .clone()
+                .unwrap_or_else(|| user.id.clone());
+            self.emit(Event::Auth(AuthStatus::Connected { username }));
+            self.emit(Event::Api(Box::new(ApiResponse::Me(Ok(user)))));
         } else {
             self.emit(Event::Auth(AuthStatus::SignedOut));
         }
@@ -329,6 +407,16 @@ impl SmoothieWorker {
                 self.last_health = Some(health.clone());
                 self.emit_soloist_playback_status(&health);
             }
+            ProtoEvent::UserProfileUpdated(profile) => {
+                let user = user_profile_to_user(&profile);
+                let username = user
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| user.id.clone());
+                self.user_profile = Some(profile);
+                self.emit(Event::Auth(AuthStatus::Connected { username }));
+                self.emit(Event::Api(Box::new(ApiResponse::Me(Ok(user)))));
+            }
             ProtoEvent::Notice {
                 level,
                 code,
@@ -414,12 +502,81 @@ impl SmoothieWorker {
                     palette: Ok(Vec::new()),
                 });
             }
+            Command::Soloist { prefs, .. } => {
+                if let Some(session) = self.session.clone() {
+                    let emitter = self.emitter();
+                    let local_active = self.last_sync == SyncState::LocalActive;
+                    tokio::spawn(async move {
+                        let current = match emitter
+                            .request(&session, ProtoCmd::GetPlaybackSettings, local_active)
+                            .await
+                        {
+                            Ok((_, ResponseData::PlaybackSettings(s))) => s,
+                            _ => protocol::PlaybackSettings::default(),
+                        };
+                        let quality = match prefs.quality {
+                            Some(2) => AudioQuality::Normal,
+                            Some(3) => AudioQuality::High,
+                            Some(4) => AudioQuality::VeryHigh,
+                            Some(5) => AudioQuality::Lossless,
+                            _ => AudioQuality::Auto,
+                        };
+                        let updated = protocol::PlaybackSettings {
+                            quality,
+                            normalize: prefs.normalize,
+                            ..current
+                        };
+                        let _ = emitter
+                            .request(
+                                &session,
+                                ProtoCmd::SetPlaybackSettings { settings: updated },
+                                local_active,
+                            )
+                            .await;
+                    });
+                }
+            }
             Command::Lyrics(req) => {
-                // Lyrics fetching will move to `smoothied` in a follow-up backend upgrade.
-                self.emit(Event::Lyrics {
-                    uri: req.uri,
-                    result: Ok(None),
-                });
+                if let Some(session) = self.ensure_session().await {
+                    let emitter = self.emitter();
+                    let local_active = self.last_sync == SyncState::LocalActive;
+                    tokio::spawn(async move {
+                        let album = (!req.query.album.trim().is_empty())
+                            .then(|| req.query.album.clone());
+                        let duration_ms =
+                            (req.query.duration_ms > 0).then(|| u64::from(req.query.duration_ms));
+                        let res = emitter
+                            .request(
+                                &session,
+                                ProtoCmd::GetLyrics {
+                                    track_uri: TrackUri::from(req.uri.clone()),
+                                    title: req.query.title,
+                                    artist: req.query.artist,
+                                    album,
+                                    duration_ms,
+                                    force_refresh: false,
+                                },
+                                local_active,
+                            )
+                            .await;
+                        let mapped = match res {
+                            Ok((_, ResponseData::Lyrics(opt))) => {
+                                Ok(opt.map(lyrics_result_to_ui_lyrics))
+                            }
+                            Ok(_) => Ok(None),
+                            Err(err) => Err(err.to_string()),
+                        };
+                        emitter.emit(Event::Lyrics {
+                            uri: req.uri,
+                            result: mapped,
+                        });
+                    });
+                } else {
+                    self.emit(Event::Lyrics {
+                        uri: req.uri,
+                        result: Ok(None),
+                    });
+                }
             }
             Command::Rootlist => {
                 self.emit(Event::Rootlist {
@@ -593,11 +750,36 @@ impl SmoothieWorker {
             return;
         };
 
+        let emitter = self.emitter();
+        let local_active = self.last_sync == SyncState::LocalActive;
+
         match req {
             ApiRequest::Me => {
-                self.emit(Event::Api(Box::new(ApiResponse::Me(Ok(
-                    placeholder_user(),
-                )))));
+                if let Some(profile) = &self.user_profile {
+                    self.emit(Event::Api(Box::new(ApiResponse::Me(Ok(
+                        user_profile_to_user(profile),
+                    )))));
+                } else {
+                    tokio::spawn(async move {
+                        let res = emitter
+                            .request(
+                                &session,
+                                ProtoCmd::GetUserProfile {
+                                    force_refresh: false,
+                                },
+                                local_active,
+                            )
+                            .await;
+                        let mapped = match res {
+                            Ok((_, ResponseData::UserProfile(Some(p)))) => {
+                                Ok(user_profile_to_user(&p))
+                            }
+                            Ok(_) => Ok(placeholder_user()),
+                            Err(err) => Err(client_error_to_api_error(&err)),
+                        };
+                        emitter.emit(Event::Api(Box::new(ApiResponse::Me(mapped))));
+                    });
+                }
             }
             ApiRequest::Devices => {
                 self.refresh_devices(&session).await;
@@ -638,33 +820,81 @@ impl SmoothieWorker {
                 if self.playlists_cache.is_empty() {
                     self.refresh_playlists(&session, generation).await;
                 }
-                let result = self
-                    .playlists_cache
-                    .iter()
-                    .find(|p| p.id == id)
-                    .cloned()
-                    .ok_or_else(|| ApiError::Status {
-                        status: 404,
-                        message: format!("Playlist {id} not found in local library"),
+                if let Some(local) = self.playlists_cache.iter().find(|p| p.id == id).cloned() {
+                    self.emit(Event::Api(Box::new(ApiResponse::Playlist {
+                        id,
+                        generation,
+                        result: Ok(local),
+                    })));
+                } else {
+                    tokio::spawn(async move {
+                        let res = emitter
+                            .request(
+                                &session,
+                                ProtoCmd::GetExternalPlaylist {
+                                    playlist_id: PlaylistId::from(id.clone()),
+                                },
+                                local_active,
+                            )
+                            .await;
+                        let mapped = match res {
+                            Ok((_, ResponseData::PlaylistDetail(detail))) => {
+                                Ok(playlist_detail_to_playlist(&detail))
+                            }
+                            Ok(_) => Err(ApiError::Status {
+                                status: 404,
+                                message: format!("Playlist {id} not found"),
+                            }),
+                            Err(err) => Err(client_error_to_api_error(&err)),
+                        };
+                        emitter.emit(Event::Api(Box::new(ApiResponse::Playlist {
+                            id,
+                            generation,
+                            result: mapped,
+                        })));
                     });
-                self.emit(Event::Api(Box::new(ApiResponse::Playlist {
-                    id,
-                    generation,
-                    result,
-                })));
+                }
             }
             ApiRequest::PlaylistItems {
                 id,
                 offset,
                 generation,
             } => {
-                let result = self.fetch_playlist_items(&session, &id, offset).await;
-                self.emit(Event::Api(Box::new(ApiResponse::PlaylistItems {
-                    id,
-                    offset,
-                    generation,
-                    result,
-                })));
+                let in_local = self.playlists_cache.iter().any(|p| p.id == id);
+                if in_local {
+                    let result = self.fetch_playlist_items(&session, &id, offset).await;
+                    self.emit(Event::Api(Box::new(ApiResponse::PlaylistItems {
+                        id,
+                        offset,
+                        generation,
+                        result,
+                    })));
+                } else {
+                    tokio::spawn(async move {
+                        let res = emitter
+                            .request(
+                                &session,
+                                ProtoCmd::GetExternalPlaylist {
+                                    playlist_id: PlaylistId::from(id.clone()),
+                                },
+                                local_active,
+                            )
+                            .await;
+                        let mapped = match res {
+                            Ok((_, ResponseData::PlaylistDetail(detail))) => {
+                                Ok(tracks_to_playlist_page(&detail.tracks, offset))
+                            }
+                            Ok(_) => Ok(Page::default()),
+                            Err(err) => Err(client_error_to_api_error(&err)),
+                        };
+                        emitter.emit(Event::Api(Box::new(ApiResponse::PlaylistItems {
+                            id,
+                            offset,
+                            generation,
+                            result: mapped,
+                        })));
+                    });
+                }
             }
             ApiRequest::PlaylistSample {
                 id,
@@ -679,29 +909,50 @@ impl SmoothieWorker {
                 })));
             }
             ApiRequest::Search { query, serial } | ApiRequest::SearchCatalogue { query, serial } => {
-                let res = session
-                    .request(ProtoCmd::SearchLibrary {
-                        query: query.clone(),
-                        limit: SEARCH_LIMIT,
-                    })
-                    .await;
-                let result = match res {
-                    Ok((_, ResponseData::Tracks(tracks))) => {
-                        let converted: Vec<Track> =
-                            tracks.iter().map(track_summary_to_track).collect();
-                        Ok(SearchResults {
-                            tracks: Some(Page::whole(converted)),
-                            ..SearchResults::default()
-                        })
-                    }
-                    Ok(_) => Ok(SearchResults::default()),
-                    Err(err) => Err(client_error_to_api_error(&err)),
-                };
-                self.emit(Event::Api(Box::new(ApiResponse::Search {
-                    query,
-                    serial,
-                    result,
-                })));
+                tokio::spawn(async move {
+                    let catalog_res = emitter
+                        .request(
+                            &session,
+                            ProtoCmd::SearchCatalog {
+                                query: query.clone(),
+                                limit: 10,
+                            },
+                            local_active,
+                        )
+                        .await;
+                    let result = match catalog_res {
+                        Ok((_, ResponseData::CatalogSearch(res))) => {
+                            Ok(catalog_search_to_results(&res))
+                        }
+                        _ => {
+                            // Fall back to instant offline SQLite FTS5 search if catalog search is
+                            // unavailable or offline.
+                            match session
+                                .request(ProtoCmd::SearchLibrary {
+                                    query: query.clone(),
+                                    limit: SEARCH_LIMIT,
+                                })
+                                .await
+                            {
+                                Ok((_, ResponseData::Tracks(tracks))) => {
+                                    let converted: Vec<Track> =
+                                        tracks.iter().map(track_summary_to_track).collect();
+                                    Ok(SearchResults {
+                                        tracks: Some(Page::whole(converted)),
+                                        ..SearchResults::default()
+                                    })
+                                }
+                                Ok(_) => Ok(SearchResults::default()),
+                                Err(err) => Err(client_error_to_api_error(&err)),
+                            }
+                        }
+                    };
+                    emitter.emit(Event::Api(Box::new(ApiResponse::Search {
+                        query,
+                        serial,
+                        result,
+                    })));
+                });
             }
             ApiRequest::Transfer { device_id, .. } => {
                 let is_local = self.local_device_id.as_deref() == Some(device_id.as_str())
@@ -814,19 +1065,49 @@ impl SmoothieWorker {
                     unsupported_api_error("Creating playlists is not yet supported by smoothied"),
                 )))));
             }
-            // Catalog endpoints not yet exposed by `smoothied` degrade cleanly to empty pages.
             ApiRequest::RecentlyPlayed {
                 who,
                 generation,
                 limit,
                 ..
             } => {
-                self.emit(Event::Api(Box::new(ApiResponse::RecentlyPlayed {
-                    who,
-                    generation,
-                    limit,
-                    result: Ok(CursorPage::default()),
-                })));
+                tokio::spawn(async move {
+                    let res = emitter
+                        .request(
+                            &session,
+                            ProtoCmd::GetRecentlyPlayed {
+                                limit: limit.clamp(1, 50) as usize,
+                            },
+                            local_active,
+                        )
+                        .await;
+                    let mapped = match res {
+                        Ok((_, ResponseData::Tracks(tracks))) => {
+                            let items: Vec<PlayHistory> = tracks
+                                .iter()
+                                .map(|t| PlayHistory {
+                                    track: track_summary_to_track(t),
+                                    played_at: None,
+                                    context: None,
+                                })
+                                .collect();
+                            Ok(CursorPage {
+                                total: Some(items.len() as u32),
+                                items,
+                                next: None,
+                                cursors: None,
+                            })
+                        }
+                        Ok(_) => Ok(CursorPage::default()),
+                        Err(err) => Err(client_error_to_api_error(&err)),
+                    };
+                    emitter.emit(Event::Api(Box::new(ApiResponse::RecentlyPlayed {
+                        who,
+                        generation,
+                        limit,
+                        result: mapped,
+                    })));
+                });
             }
             ApiRequest::TopTracks {
                 period,
@@ -834,19 +1115,60 @@ impl SmoothieWorker {
                 full,
                 generation,
             } => {
-                self.emit(Event::Api(Box::new(ApiResponse::TopTracks {
-                    period,
-                    offset,
-                    full,
-                    generation,
-                    result: Ok(Page::default()),
-                })));
+                tokio::spawn(async move {
+                    let limit = if full { 50 } else { 20 };
+                    let res = emitter
+                        .request(
+                            &session,
+                            ProtoCmd::GetTopTracks {
+                                time_range: top_period_to_time_range(period),
+                                limit,
+                            },
+                            local_active,
+                        )
+                        .await;
+                    let mapped = match res {
+                        Ok((_, ResponseData::Tracks(tracks))) => {
+                            let converted: Vec<Track> =
+                                tracks.iter().map(track_summary_to_track).collect();
+                            Ok(Page::whole(converted))
+                        }
+                        Ok(_) => Ok(Page::default()),
+                        Err(err) => Err(client_error_to_api_error(&err)),
+                    };
+                    emitter.emit(Event::Api(Box::new(ApiResponse::TopTracks {
+                        period,
+                        offset,
+                        full,
+                        generation,
+                        result: mapped,
+                    })));
+                });
             }
             ApiRequest::TopArtists { generation } => {
-                self.emit(Event::Api(Box::new(ApiResponse::TopArtists {
-                    generation,
-                    result: Ok(Vec::new()),
-                })));
+                tokio::spawn(async move {
+                    let res = emitter
+                        .request(
+                            &session,
+                            ProtoCmd::GetTopArtists {
+                                time_range: TopTimeRange::MediumTerm,
+                                limit: 20,
+                            },
+                            local_active,
+                        )
+                        .await;
+                    let mapped = match res {
+                        Ok((_, ResponseData::Artists(artists))) => {
+                            Ok(artists.iter().map(artist_summary_to_artist).collect())
+                        }
+                        Ok(_) => Ok(Vec::new()),
+                        Err(err) => Err(client_error_to_api_error(&err)),
+                    };
+                    emitter.emit(Event::Api(Box::new(ApiResponse::TopArtists {
+                        generation,
+                        result: mapped,
+                    })));
+                });
             }
             ApiRequest::Recommendations { generation, .. } => {
                 self.emit(Event::Api(Box::new(ApiResponse::Recommendations {
@@ -881,24 +1203,119 @@ impl SmoothieWorker {
                 })));
             }
             ApiRequest::SavedTracks { offset, generation } => {
-                self.emit(Event::Api(Box::new(ApiResponse::SavedTracks {
-                    offset,
-                    generation,
-                    account_id: Some(PLACEHOLDER_USER_ID.to_owned()),
-                    result: Ok(Page::default()),
-                })));
+                let account_id = self
+                    .user_profile
+                    .as_ref()
+                    .map(|p| p.id.clone())
+                    .or_else(|| Some(PLACEHOLDER_USER_ID.to_owned()));
+                tokio::spawn(async move {
+                    let res = session.request(ProtoCmd::GetLikedTracks).await;
+                    let mapped = match res {
+                        Ok((_, ResponseData::Tracks(tracks))) => {
+                            let total = tracks.len() as u32;
+                            let start = (offset as usize).min(tracks.len());
+                            let end = (start + PLAYLIST_PAGE_SIZE as usize).min(tracks.len());
+                            let items: Vec<SavedTrack> = tracks[start..end]
+                                .iter()
+                                .map(|t| SavedTrack {
+                                    added_at: None,
+                                    track: track_summary_to_track(t),
+                                })
+                                .collect();
+                            let next = (end < tracks.len()).then(|| format!("local:{end}"));
+                            Ok(Page {
+                                items,
+                                total,
+                                limit: PLAYLIST_PAGE_SIZE,
+                                offset,
+                                next,
+                            })
+                        }
+                        Ok(_) => Ok(Page::default()),
+                        Err(err) => Err(client_error_to_api_error(&err)),
+                    };
+                    emitter.emit(Event::Api(Box::new(ApiResponse::SavedTracks {
+                        offset,
+                        generation,
+                        account_id,
+                        result: mapped,
+                    })));
+                });
             }
             ApiRequest::SavedAlbums { offset } => {
-                self.emit(Event::Api(Box::new(ApiResponse::SavedAlbums {
-                    offset,
-                    result: Ok(Page::default()),
-                })));
+                tokio::spawn(async move {
+                    let res = emitter
+                        .request(
+                            &session,
+                            ProtoCmd::GetSavedAlbums {
+                                limit: 20,
+                                offset: offset as usize,
+                            },
+                            local_active,
+                        )
+                        .await;
+                    let mapped = match res {
+                        Ok((_, ResponseData::Albums(albums))) => {
+                            let items: Vec<SavedAlbum> = albums
+                                .iter()
+                                .map(|a| SavedAlbum {
+                                    added_at: None,
+                                    album: album_summary_to_album(a),
+                                })
+                                .collect();
+                            let total = offset + items.len() as u32;
+                            Ok(Page {
+                                items,
+                                total,
+                                limit: 20,
+                                offset,
+                                next: None,
+                            })
+                        }
+                        Ok(_) => Ok(Page::default()),
+                        Err(err) => Err(client_error_to_api_error(&err)),
+                    };
+                    emitter.emit(Event::Api(Box::new(ApiResponse::SavedAlbums {
+                        offset,
+                        result: mapped,
+                    })));
+                });
             }
             ApiRequest::FollowedArtists { after } => {
-                self.emit(Event::Api(Box::new(ApiResponse::FollowedArtists {
-                    after,
-                    result: Ok(CursorPage::default()),
-                })));
+                tokio::spawn(async move {
+                    let res = emitter
+                        .request(
+                            &session,
+                            ProtoCmd::GetFollowedArtists {
+                                limit: 20,
+                                after: after.clone(),
+                            },
+                            local_active,
+                        )
+                        .await;
+                    let mapped = match res {
+                        Ok((_, ResponseData::FollowedArtists(page))) => {
+                            let items: Vec<Artist> =
+                                page.artists.iter().map(artist_summary_to_artist).collect();
+                            let next = page.next_cursor.clone();
+                            Ok(CursorPage {
+                                total: Some(items.len() as u32),
+                                items,
+                                next: next.clone(),
+                                cursors: next.map(|c| Cursors {
+                                    after: Some(c),
+                                    before: None,
+                                }),
+                            })
+                        }
+                        Ok(_) => Ok(CursorPage::default()),
+                        Err(err) => Err(client_error_to_api_error(&err)),
+                    };
+                    emitter.emit(Event::Api(Box::new(ApiResponse::FollowedArtists {
+                        after,
+                        result: mapped,
+                    })));
+                });
             }
             ApiRequest::SavedShows { offset } => {
                 self.emit(Event::Api(Box::new(ApiResponse::SavedShows {
@@ -913,11 +1330,24 @@ impl SmoothieWorker {
                 })));
             }
             ApiRequest::Contains { uris } => {
-                let len = uris.len();
-                self.emit(Event::Api(Box::new(ApiResponse::Contains {
-                    uris,
-                    result: Ok(vec![false; len]),
-                })));
+                tokio::spawn(async move {
+                    let res = emitter
+                        .request(
+                            &session,
+                            ProtoCmd::CheckLibraryContains { uris: uris.clone() },
+                            local_active,
+                        )
+                        .await;
+                    let mapped = match res {
+                        Ok((_, ResponseData::LibraryContains(flags))) => Ok(flags),
+                        Ok(_) => Ok(vec![false; uris.len()]),
+                        Err(err) => Err(client_error_to_api_error(&err)),
+                    };
+                    emitter.emit(Event::Api(Box::new(ApiResponse::Contains {
+                        uris,
+                        result: mapped,
+                    })));
+                });
             }
             ApiRequest::HomeEpisodes { generation, .. } => {
                 self.emit(Event::Api(Box::new(ApiResponse::HomeEpisodes {
@@ -969,13 +1399,32 @@ impl SmoothieWorker {
                     )),
                 })));
             }
-            ApiRequest::UpdatePlaylist { id, .. } => {
-                self.emit(Event::Api(Box::new(ApiResponse::PlaylistUpdated {
-                    id,
-                    result: Err(unsupported_api_error(
-                        "Editing playlist metadata is not yet supported by smoothied",
-                    )),
-                })));
+            ApiRequest::UpdatePlaylist {
+                id,
+                name,
+                description,
+                public,
+            } => {
+                tokio::spawn(async move {
+                    let res = emitter
+                        .request(
+                            &session,
+                            ProtoCmd::UpdatePlaylistDetails {
+                                playlist_id: PlaylistId::from(id.clone()),
+                                name,
+                                description,
+                                public,
+                            },
+                            local_active,
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|err| client_error_to_api_error(&err));
+                    emitter.emit(Event::Api(Box::new(ApiResponse::PlaylistUpdated {
+                        id,
+                        result: res,
+                    })));
+                });
             }
             ApiRequest::CheckPlaylistDuplicates {
                 playlist_id,
@@ -1014,13 +1463,23 @@ impl SmoothieWorker {
                 })));
             }
             ApiRequest::SetSaved { uris, saved } => {
-                self.emit(Event::Api(Box::new(ApiResponse::SavedChanged {
-                    uris,
-                    saved,
-                    result: Err(unsupported_api_error(
-                        "Saving library items is not yet supported by smoothied",
-                    )),
-                })));
+                tokio::spawn(async move {
+                    let cmd = if saved {
+                        ProtoCmd::SaveToLibrary { uris: uris.clone() }
+                    } else {
+                        ProtoCmd::RemoveFromLibrary { uris: uris.clone() }
+                    };
+                    let res = emitter
+                        .request(&session, cmd, local_active)
+                        .await
+                        .map(|_| ())
+                        .map_err(|err| client_error_to_api_error(&err));
+                    emitter.emit(Event::Api(Box::new(ApiResponse::SavedChanged {
+                        uris,
+                        saved,
+                        result: res,
+                    })));
+                });
             }
             ApiRequest::SearchMore {
                 query,
@@ -1044,12 +1503,31 @@ impl SmoothieWorker {
                 })));
             }
             ApiRequest::Artist { id } => {
-                self.emit(Event::Api(Box::new(ApiResponse::Artist {
-                    id,
-                    result: Err(unsupported_api_error(
-                        "Artist pages are not yet supported by smoothied",
-                    )),
-                })));
+                tokio::spawn(async move {
+                    let res = emitter
+                        .request(
+                            &session,
+                            ProtoCmd::GetArtist {
+                                artist_id: ArtistId::from(id.clone()),
+                            },
+                            local_active,
+                        )
+                        .await;
+                    let mapped = match res {
+                        Ok((_, ResponseData::ArtistDetail(detail))) => {
+                            Ok(artist_summary_to_artist(&detail.artist))
+                        }
+                        Ok(_) => Err(ApiError::Status {
+                            status: 404,
+                            message: format!("Artist {id} not found"),
+                        }),
+                        Err(err) => Err(client_error_to_api_error(&err)),
+                    };
+                    emitter.emit(Event::Api(Box::new(ApiResponse::Artist {
+                        id,
+                        result: mapped,
+                    })));
+                });
             }
             ApiRequest::ArtistTopTracks { id, generation } => {
                 self.emit(Event::Api(Box::new(ApiResponse::ArtistTopTracks {
@@ -1059,12 +1537,32 @@ impl SmoothieWorker {
                 })));
             }
             ApiRequest::ArtistAlbums { id, groups, offset } => {
-                self.emit(Event::Api(Box::new(ApiResponse::ArtistAlbums {
-                    id,
-                    groups,
-                    offset,
-                    result: Ok(Page::default()),
-                })));
+                tokio::spawn(async move {
+                    let res = emitter
+                        .request(
+                            &session,
+                            ProtoCmd::GetArtist {
+                                artist_id: ArtistId::from(id.clone()),
+                            },
+                            local_active,
+                        )
+                        .await;
+                    let mapped = match res {
+                        Ok((_, ResponseData::ArtistDetail(detail))) => {
+                            let albums: Vec<Album> =
+                                detail.albums.iter().map(album_summary_to_album).collect();
+                            Ok(Page::whole(albums))
+                        }
+                        Ok(_) => Ok(Page::default()),
+                        Err(err) => Err(client_error_to_api_error(&err)),
+                    };
+                    emitter.emit(Event::Api(Box::new(ApiResponse::ArtistAlbums {
+                        id,
+                        groups,
+                        offset,
+                        result: mapped,
+                    })));
+                });
             }
             ApiRequest::RelatedArtists { id } => {
                 self.emit(Event::Api(Box::new(ApiResponse::RelatedArtists {
@@ -1073,33 +1571,94 @@ impl SmoothieWorker {
                 })));
             }
             ApiRequest::Album { id } => {
-                self.emit(Event::Api(Box::new(ApiResponse::Album {
-                    id,
-                    result: Err(unsupported_api_error(
-                        "Album pages are not yet supported by smoothied",
-                    )),
-                })));
+                tokio::spawn(async move {
+                    let res = emitter
+                        .request(
+                            &session,
+                            ProtoCmd::GetAlbum {
+                                album_id: AlbumId::from(id.clone()),
+                            },
+                            local_active,
+                        )
+                        .await;
+                    let mapped = match res {
+                        Ok((_, ResponseData::AlbumDetail(detail))) => {
+                            Ok(album_detail_to_album(&detail))
+                        }
+                        Ok(_) => Err(ApiError::Status {
+                            status: 404,
+                            message: format!("Album {id} not found"),
+                        }),
+                        Err(err) => Err(client_error_to_api_error(&err)),
+                    };
+                    emitter.emit(Event::Api(Box::new(ApiResponse::Album {
+                        id,
+                        result: mapped,
+                    })));
+                });
             }
             ApiRequest::AlbumTracks {
                 id,
                 offset,
                 generation,
             } => {
-                self.emit(Event::Api(Box::new(ApiResponse::AlbumTracks {
-                    id,
-                    offset,
-                    generation,
-                    result: Ok(Page::default()),
-                })));
+                tokio::spawn(async move {
+                    let res = emitter
+                        .request(
+                            &session,
+                            ProtoCmd::GetAlbum {
+                                album_id: AlbumId::from(id.clone()),
+                            },
+                            local_active,
+                        )
+                        .await;
+                    let mapped = match res {
+                        Ok((_, ResponseData::AlbumDetail(detail))) => {
+                            let tracks: Vec<Track> =
+                                detail.tracks.iter().map(track_summary_to_track).collect();
+                            Ok(Page::whole(tracks))
+                        }
+                        Ok(_) => Ok(Page::default()),
+                        Err(err) => Err(client_error_to_api_error(&err)),
+                    };
+                    emitter.emit(Event::Api(Box::new(ApiResponse::AlbumTracks {
+                        id,
+                        offset,
+                        generation,
+                        result: mapped,
+                    })));
+                });
             }
             ApiRequest::AlbumQueueTracks {
-                offset, request, ..
+                id,
+                offset,
+                request,
             } => {
-                self.emit(Event::Api(Box::new(ApiResponse::AlbumQueueTracks {
-                    offset,
-                    request,
-                    result: Ok(Page::default()),
-                })));
+                tokio::spawn(async move {
+                    let res = emitter
+                        .request(
+                            &session,
+                            ProtoCmd::GetAlbum {
+                                album_id: AlbumId::from(id),
+                            },
+                            local_active,
+                        )
+                        .await;
+                    let mapped = match res {
+                        Ok((_, ResponseData::AlbumDetail(detail))) => {
+                            let tracks: Vec<Track> =
+                                detail.tracks.iter().map(track_summary_to_track).collect();
+                            Ok(Page::whole(tracks))
+                        }
+                        Ok(_) => Ok(Page::default()),
+                        Err(err) => Err(client_error_to_api_error(&err)),
+                    };
+                    emitter.emit(Event::Api(Box::new(ApiResponse::AlbumQueueTracks {
+                        offset,
+                        request,
+                        result: mapped,
+                    })));
+                });
             }
             ApiRequest::Show { id } => {
                 self.emit(Event::Api(Box::new(ApiResponse::Show {
@@ -1117,12 +1676,29 @@ impl SmoothieWorker {
                 })));
             }
             ApiRequest::Track { id } => {
-                self.emit(Event::Api(Box::new(ApiResponse::Track {
-                    id,
-                    result: Err(unsupported_api_error(
-                        "Track detail pages are not yet supported by smoothied",
-                    )),
-                })));
+                tokio::spawn(async move {
+                    let res = emitter
+                        .request(
+                            &session,
+                            ProtoCmd::GetTrack {
+                                track_id: id.clone(),
+                            },
+                            local_active,
+                        )
+                        .await;
+                    let mapped = match res {
+                        Ok((_, ResponseData::Track(t))) => Ok(track_summary_to_track(&t)),
+                        Ok(_) => Err(ApiError::Status {
+                            status: 404,
+                            message: format!("Track {id} not found"),
+                        }),
+                        Err(err) => Err(client_error_to_api_error(&err)),
+                    };
+                    emitter.emit(Event::Api(Box::new(ApiResponse::Track {
+                        id,
+                        result: mapped,
+                    })));
+                });
             }
             ApiRequest::Episode { id } => {
                 self.emit(Event::Api(Box::new(ApiResponse::Episode {
@@ -1588,6 +2164,195 @@ pub(crate) fn placeholder_user() -> User {
     }
 }
 
+fn user_profile_to_user(profile: &UserProfile) -> User {
+    let images = profile
+        .avatar_url
+        .as_ref()
+        .map(|url| {
+            vec![Image {
+                url: url.clone(),
+                width: None,
+                height: None,
+            }]
+        })
+        .unwrap_or_default();
+    User {
+        id: profile.id.clone(),
+        display_name: profile.display_name.clone(),
+        images,
+        product: profile.product.clone(),
+        country: profile.country.clone(),
+        uri: Some(format!("spotify:user:{}", profile.id)),
+    }
+}
+
+fn lyrics_result_to_ui_lyrics(result: LyricsResult) -> UiLyrics {
+    if result.instrumental {
+        return UiLyrics {
+            lines: Vec::new(),
+            synced: false,
+            instrumental: true,
+        };
+    }
+    if !result.synced.is_empty() {
+        let lines = result
+            .synced
+            .into_iter()
+            .map(|line| LyricLine {
+                at_ms: Some(line.start_ms.min(u32::MAX as u64) as u32),
+                text: line.text,
+            })
+            .collect();
+        return UiLyrics {
+            lines,
+            synced: true,
+            instrumental: false,
+        };
+    }
+    let lines = result
+        .plain
+        .unwrap_or_default()
+        .lines()
+        .map(|text| LyricLine {
+            at_ms: None,
+            text: text.to_owned(),
+        })
+        .collect();
+    UiLyrics {
+        lines,
+        synced: false,
+        instrumental: false,
+    }
+}
+
+fn top_period_to_time_range(period: TopPeriod) -> TopTimeRange {
+    match period {
+        TopPeriod::ShortTerm => TopTimeRange::ShortTerm,
+        TopPeriod::MediumTerm => TopTimeRange::MediumTerm,
+        TopPeriod::LongTerm => TopTimeRange::LongTerm,
+    }
+}
+
+fn album_summary_to_album(summary: &AlbumSummary) -> Album {
+    let id = summary.id.as_str().to_owned();
+    let images = summary
+        .cover_url
+        .as_ref()
+        .map(|url| {
+            vec![Image {
+                url: url.clone(),
+                width: None,
+                height: None,
+            }]
+        })
+        .unwrap_or_default();
+    let artists = summary
+        .artists
+        .iter()
+        .map(|a| ArtistRef {
+            id: a.id.as_ref().map(|id| id.as_str().to_owned()),
+            name: a.name.clone(),
+            uri: a
+                .id
+                .as_ref()
+                .map(|id| format!("spotify:artist:{}", id.as_str())),
+        })
+        .collect();
+    Album {
+        id: id.clone(),
+        name: summary.name.clone(),
+        uri: format!("spotify:album:{id}"),
+        total_tracks: Some(summary.total_tracks),
+        images,
+        artists,
+        release_date: summary.release_year.map(|y| y.to_string()),
+        ..Album::default()
+    }
+}
+
+fn album_detail_to_album(detail: &AlbumDetail) -> Album {
+    let mut album = album_summary_to_album(&detail.album);
+    album.album_type = detail.album_type.clone();
+    album.label = detail.label.clone();
+    let tracks: Vec<Track> = detail.tracks.iter().map(track_summary_to_track).collect();
+    album.total_tracks = Some(tracks.len() as u32);
+    album.tracks = Some(Page::whole(tracks));
+    album
+}
+
+fn artist_summary_to_artist(summary: &ArtistSummary) -> Artist {
+    let id = summary.id.as_str().to_owned();
+    let images = summary
+        .image_url
+        .as_ref()
+        .map(|url| {
+            vec![Image {
+                url: url.clone(),
+                width: None,
+                height: None,
+            }]
+        })
+        .unwrap_or_default();
+    Artist {
+        id: id.clone(),
+        name: summary.name.clone(),
+        uri: format!("spotify:artist:{id}"),
+        images,
+        ..Artist::default()
+    }
+}
+
+fn playlist_detail_to_playlist(detail: &PlaylistDetail) -> Playlist {
+    let mut pl = playlist_summary_to_playlist(&detail.playlist);
+    pl.description = detail.description.clone();
+    pl
+}
+
+fn tracks_to_playlist_page(tracks: &[TrackSummary], offset: u32) -> Page<PlaylistItem> {
+    let total = tracks.len() as u32;
+    let start = (offset as usize).min(tracks.len());
+    let end = (start + PLAYLIST_PAGE_SIZE as usize).min(tracks.len());
+    let items: Vec<PlaylistItem> = tracks[start..end]
+        .iter()
+        .map(|t| {
+            let playable = PlayableItem::Track(track_summary_to_track(t));
+            PlaylistItem {
+                added_at: None,
+                added_by: None,
+                is_local: false,
+                item: Some(playable.clone()),
+                track: Some(playable),
+            }
+        })
+        .collect();
+    let next = (end < tracks.len()).then(|| format!("ext:{end}"));
+    Page {
+        items,
+        total,
+        limit: PLAYLIST_PAGE_SIZE,
+        offset,
+        next,
+    }
+}
+
+fn catalog_search_to_results(res: &CatalogSearchResults) -> SearchResults {
+    let tracks: Vec<Track> = res.tracks.iter().map(track_summary_to_track).collect();
+    let albums: Vec<Album> = res.albums.iter().map(album_summary_to_album).collect();
+    let artists: Vec<Artist> = res.artists.iter().map(artist_summary_to_artist).collect();
+    let playlists: Vec<Playlist> = res
+        .playlists
+        .iter()
+        .map(playlist_summary_to_playlist)
+        .collect();
+    SearchResults {
+        tracks: (!tracks.is_empty()).then(|| Page::whole(tracks)),
+        albums: (!albums.is_empty()).then(|| Page::whole(albums)),
+        artists: (!artists.is_empty()).then(|| Page::whole(artists)),
+        playlists: (!playlists.is_empty()).then(|| Page::whole(playlists)),
+        ..SearchResults::default()
+    }
+}
+
 fn unsupported_api_error(message: &str) -> ApiError {
     ApiError::Status {
         status: 501,
@@ -1625,6 +2390,7 @@ pub async fn run_headless_bridge(
         last_playback: None,
         last_sync: SyncState::Detached,
         last_health: None,
+        user_profile: None,
         local_ready: false,
         local_device_id: None,
         last_queue_current: None,

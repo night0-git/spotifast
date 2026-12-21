@@ -107,6 +107,7 @@ fn synthetic_snapshot(is_local_active: bool, device_id: &str, track_name: &str) 
             http_429_count: 0,
             background_in_flight: 0,
         },
+        user_profile: None,
     }
 }
 
@@ -754,12 +755,7 @@ async fn bridge_recovers_local_readiness_propagates_supports_volume_and_syncs_ac
     })
     .await;
 
-    // 4. Unhandled catalog/mutation requests emit explicit responses instead of hanging.
-    cmd_tx
-        .send(Command::Api(ApiRequest::Artist {
-            id: "art_1".to_owned(),
-        }))
-        .unwrap();
+    // 4. Unhandled mutation requests emit explicit errors, and wired catalog requests forward to smoothied.
     cmd_tx
         .send(Command::Api(ApiRequest::CreatePlaylist {
             name: "New".to_owned(),
@@ -767,18 +763,23 @@ async fn bridge_recovers_local_readiness_propagates_supports_volume_and_syncs_ac
             description: String::new(),
         }))
         .unwrap();
-
-    wait_event(&ev_rx, Duration::from_secs(3), |e| {
-        matches!(
-            e,
-            Event::Api(resp) if matches!(resp.as_ref(), ApiResponse::Artist { id, result: Err(_) } if id == "art_1")
-        )
-    })
-    .await;
     wait_event(&ev_rx, Duration::from_secs(3), |e| {
         matches!(
             e,
             Event::Api(resp) if matches!(resp.as_ref(), ApiResponse::PlaylistCreated(Err(_)))
+        )
+    })
+    .await;
+
+    cmd_tx
+        .send(Command::Api(ApiRequest::Artist {
+            id: "art_1".to_owned(),
+        }))
+        .unwrap();
+    wait_event(&ev_rx, Duration::from_secs(3), |e| {
+        matches!(
+            e,
+            Event::Api(resp) if matches!(resp.as_ref(), ApiResponse::Artist { id, .. } if id == "art_1")
         )
     })
     .await;
