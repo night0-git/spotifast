@@ -10,7 +10,7 @@ use protocol::{
     QueueEntry, QueueLayer, QueueSlice, QueueSummary, RepeatMode as ProtoRepeat, ResponseData,
     ServerFrame, SyncState, TrackSummary, TrackUri, read_frame, write_frame,
 };
-use spotifast::backend::{ApiRequest, ApiResponse, AuthStatus, Command, Event};
+use spotifast::backend::{ApiRequest, ApiResponse, AuthStatus, Command, Event, LocalPlayback};
 use spotifast::player::{LoadSpec, Playback, PlayerCommand, RepeatMode};
 use spotifast::smoothie_bridge::{
     playback_state_to_local_state, playback_state_to_remote_state, queue_slice_to_queue,
@@ -300,6 +300,7 @@ async fn bridge_translates_commands_surfaces_errors_and_recovers_on_resync_notic
                     is_local: true,
                     is_restricted: false,
                     volume_pct: Some(50),
+                    supports_volume: Some(true),
                 }])),
                 ProtoCmd::ListPlaylists => Ok(ResponseData::Playlists(vec![PlaylistSummary {
                     id: PlaylistId::from("pl_1"),
@@ -545,6 +546,290 @@ async fn bridge_sign_in_forwards_client_id_and_transitions_on_push_notice() {
 
     wait_event(&ev_rx, Duration::from_secs(3), |e| {
         matches!(e, Event::Auth(AuthStatus::Connected { .. }))
+    })
+    .await;
+
+    let _ = cmd_tx.send(Command::Shutdown);
+    let _ = tokio::time::timeout(Duration::from_secs(2), bridge).await;
+    server.abort();
+    let _ = std::fs::remove_file(sock_path);
+}
+
+#[tokio::test]
+async fn bridge_recovers_local_readiness_propagates_supports_volume_and_syncs_active_device() {
+    let (endpoint, sock_path) = temp_socket("coldstart");
+    let mut listener = IpcListener::bind(&endpoint).unwrap();
+    let mut initial_snap = synthetic_snapshot(false, "dev_phone", "Track Alpha");
+    initial_snap.health.soloist_connected = false;
+    initial_snap.health.soloist_device_id = None;
+    let received_cmds = Arc::new(Mutex::new(Vec::<ProtoCmd>::new()));
+    let received_srv = Arc::clone(&received_cmds);
+
+    let server = tokio::spawn(async move {
+        let mut stream = listener.accept().await.unwrap();
+        let _: ClientFrame = read_frame(&mut stream).await.unwrap().unwrap();
+        let mut seq = 1u64;
+        write_frame(
+            &mut stream,
+            &ServerFrame::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                daemon_pid: 4242,
+                seq,
+                snapshot: Box::new(initial_snap),
+            },
+        )
+        .await
+        .unwrap();
+
+        while let Ok(Some(ClientFrame::Request { id, cmd })) =
+            read_frame::<_, ClientFrame>(&mut stream).await
+        {
+            received_srv.lock().unwrap().push(cmd.clone());
+            seq += 1;
+            let result = match cmd {
+                ProtoCmd::ListDevices => Ok(ResponseData::Devices(vec![
+                    DeviceInfo {
+                        id: DeviceId::from("dev_phone"),
+                        name: "Synthetic Phone".to_owned(),
+                        device_type: "Smartphone".to_owned(),
+                        is_active: true,
+                        is_local: false,
+                        is_restricted: false,
+                        volume_pct: Some(50),
+                        supports_volume: Some(false),
+                    },
+                    DeviceInfo {
+                        id: DeviceId::from("dev_local"),
+                        name: "Smoothie".to_owned(),
+                        device_type: "Computer".to_owned(),
+                        is_active: false,
+                        is_local: true,
+                        is_restricted: false,
+                        volume_pct: Some(50),
+                        supports_volume: Some(true),
+                    },
+                ])),
+                ProtoCmd::ListPlaylists => Ok(ResponseData::Playlists(Vec::new())),
+                ProtoCmd::GetQueueSlice { .. } => Ok(ResponseData::QueueSlice(QueueSlice {
+                    revision: 1,
+                    offset: 0,
+                    total_len: 0,
+                    entries: Vec::new(),
+                })),
+                ProtoCmd::ClaimLocal => Ok(ResponseData::Ack),
+                _ => Ok(ResponseData::Ack),
+            };
+            write_frame(&mut stream, &ServerFrame::Response { id, seq, result })
+                .await
+                .unwrap();
+
+            if matches!(cmd, ProtoCmd::ClaimLocal) {
+                seq += 1;
+                write_frame(
+                    &mut stream,
+                    &ServerFrame::Event {
+                        seq,
+                        event: ProtoEvent::SyncStateChanged {
+                            state: SyncState::LocalActive,
+                            active_device_id: Some(DeviceId::from("dev_local")),
+                            active_context_uri: None,
+                        },
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        }
+    });
+
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+    let bridge = tokio::spawn(run_headless_bridge(endpoint, cmd_rx, ev_tx));
+
+    // 1. Even though Welcome had soloist_connected=false, startup ListDevices discovers is_local
+    //    and promotes LocalPlayback to Ready with dev_local.
+    wait_event(&ev_rx, Duration::from_secs(3), |e| {
+        matches!(e, Event::Playback(LocalPlayback::Ready { device_id }) if device_id == "dev_local")
+    })
+    .await;
+
+    // 2. Startup playback state uses the hydrated phone device with supports_volume = Some(false).
+    wait_event(&ev_rx, Duration::from_secs(3), |e| {
+        matches!(
+            e,
+            Event::Api(resp) if matches!(
+                resp.as_ref(),
+                ApiResponse::PlaybackState {
+                    result: Ok(Some(pb)),
+                    ..
+                } if pb.device.as_ref().and_then(|d| d.supports_volume) == Some(false)
+                    && pb.device.as_ref().map(|d| d.name.as_str()) == Some("Synthetic Phone")
+            )
+        )
+    })
+    .await;
+
+    // 3. Transferring to dev_local routes to ClaimLocal (not TransferTo) and updates cached
+    //    devices so only dev_local is marked is_active.
+    cmd_tx
+        .send(Command::Api(ApiRequest::Transfer {
+            device_id: "dev_local".to_owned(),
+            play: true,
+        }))
+        .unwrap();
+
+    wait_event(&ev_rx, Duration::from_secs(3), |e| {
+        matches!(
+            e,
+            Event::Api(resp) if matches!(
+                resp.as_ref(),
+                ApiResponse::Devices(Ok(devs))
+                    if devs.iter().any(|d| d.id.as_deref() == Some("dev_local") && d.is_active)
+                        && devs.iter().any(|d| d.id.as_deref() == Some("dev_phone") && !d.is_active)
+            )
+        )
+    })
+    .await;
+
+    // 4. Unhandled catalog/mutation requests emit explicit responses instead of hanging.
+    cmd_tx
+        .send(Command::Api(ApiRequest::Artist {
+            id: "art_1".to_owned(),
+        }))
+        .unwrap();
+    cmd_tx
+        .send(Command::Api(ApiRequest::CreatePlaylist {
+            name: "New".to_owned(),
+            public: false,
+            description: String::new(),
+        }))
+        .unwrap();
+
+    wait_event(&ev_rx, Duration::from_secs(3), |e| {
+        matches!(
+            e,
+            Event::Api(resp) if matches!(resp.as_ref(), ApiResponse::Artist { id, result: Err(_) } if id == "art_1")
+        )
+    })
+    .await;
+    wait_event(&ev_rx, Duration::from_secs(3), |e| {
+        matches!(
+            e,
+            Event::Api(resp) if matches!(resp.as_ref(), ApiResponse::PlaylistCreated(Err(_)))
+        )
+    })
+    .await;
+
+    let recorded = received_cmds.lock().unwrap().clone();
+    assert!(recorded.iter().any(|c| matches!(c, ProtoCmd::ClaimLocal)));
+    assert!(!recorded.iter().any(|c| matches!(c, ProtoCmd::TransferTo { .. })));
+
+    let _ = cmd_tx.send(Command::Shutdown);
+    let _ = tokio::time::timeout(Duration::from_secs(2), bridge).await;
+    server.abort();
+    let _ = std::fs::remove_file(sock_path);
+}
+
+#[tokio::test]
+async fn bridge_disconnect_resets_local_playback_and_reconnect_restores_session() {
+    let (endpoint, sock_path) = temp_socket("reconnect");
+    let mut listener = IpcListener::bind(&endpoint).unwrap();
+    let initial_snap = synthetic_snapshot(true, "dev_local", "Track Alpha");
+
+    let server = tokio::spawn(async move {
+        // First connection: send Welcome, reply to startup hydration, then drop stream.
+        {
+            let mut stream = listener.accept().await.unwrap();
+            let _: ClientFrame = read_frame(&mut stream).await.unwrap().unwrap();
+            let mut seq = 1u64;
+            write_frame(
+                &mut stream,
+                &ServerFrame::Welcome {
+                    protocol_version: PROTOCOL_VERSION,
+                    daemon_pid: 4242,
+                    seq,
+                    snapshot: Box::new(initial_snap.clone()),
+                },
+            )
+            .await
+            .unwrap();
+            for _ in 0..3 {
+                if let Ok(Some(ClientFrame::Request { id, cmd })) =
+                    read_frame::<_, ClientFrame>(&mut stream).await
+                {
+                    seq += 1;
+                    let result = match cmd {
+                        ProtoCmd::ListDevices => Ok(ResponseData::Devices(Vec::new())),
+                        ProtoCmd::ListPlaylists => Ok(ResponseData::Playlists(Vec::new())),
+                        ProtoCmd::GetQueueSlice { .. } => {
+                            Ok(ResponseData::QueueSlice(QueueSlice {
+                                revision: 1,
+                                offset: 0,
+                                total_len: 0,
+                                entries: Vec::new(),
+                            }))
+                        }
+                        _ => Ok(ResponseData::Ack),
+                    };
+                    let _ =
+                        write_frame(&mut stream, &ServerFrame::Response { id, seq, result }).await;
+                }
+            }
+        }
+
+        // Second connection after Command::Reconnect.
+        let mut stream = listener.accept().await.unwrap();
+        let _: ClientFrame = read_frame(&mut stream).await.unwrap().unwrap();
+        let mut seq = 1u64;
+        write_frame(
+            &mut stream,
+            &ServerFrame::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                daemon_pid: 4243,
+                seq,
+                snapshot: Box::new(initial_snap),
+            },
+        )
+        .await
+        .unwrap();
+        while let Ok(Some(ClientFrame::Request { id, cmd })) =
+            read_frame::<_, ClientFrame>(&mut stream).await
+        {
+            seq += 1;
+            let result = match cmd {
+                ProtoCmd::ListDevices => Ok(ResponseData::Devices(Vec::new())),
+                ProtoCmd::ListPlaylists => Ok(ResponseData::Playlists(Vec::new())),
+                ProtoCmd::GetQueueSlice { .. } => Ok(ResponseData::QueueSlice(QueueSlice {
+                    revision: 1,
+                    offset: 0,
+                    total_len: 0,
+                    entries: Vec::new(),
+                })),
+                _ => Ok(ResponseData::Ack),
+            };
+            let _ = write_frame(&mut stream, &ServerFrame::Response { id, seq, result }).await;
+        }
+    });
+
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+    let bridge = tokio::spawn(run_headless_bridge(endpoint, cmd_rx, ev_tx));
+
+    wait_event(&ev_rx, Duration::from_secs(3), |e| {
+        matches!(e, Event::Playback(LocalPlayback::Ready { .. }))
+    })
+    .await;
+
+    // Server drops the first connection -> bridge emits LocalPlayback::Unavailable.
+    wait_event(&ev_rx, Duration::from_secs(3), |e| {
+        matches!(e, Event::Playback(LocalPlayback::Unavailable))
+    })
+    .await;
+
+    // Reconnect restores the session and LocalPlayback::Ready.
+    cmd_tx.send(Command::Reconnect).unwrap();
+    wait_event(&ev_rx, Duration::from_secs(3), |e| {
+        matches!(e, Event::Playback(LocalPlayback::Ready { .. }))
     })
     .await;
 

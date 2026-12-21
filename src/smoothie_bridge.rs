@@ -43,6 +43,8 @@ pub(crate) struct SmoothieWorker {
     last_playback: Option<ProtoPlayback>,
     last_sync: SyncState,
     last_health: Option<HealthTelemetry>,
+    local_ready: bool,
+    local_device_id: Option<String>,
     last_queue_current: Option<TrackSummary>,
     last_devices: Vec<Device>,
     playlists_cache: Vec<Playlist>,
@@ -71,6 +73,8 @@ impl SmoothieWorker {
             last_playback: None,
             last_sync: SyncState::Detached,
             last_health: None,
+            local_ready: false,
+            local_device_id: None,
             last_queue_current: None,
             last_devices: Vec::new(),
             playlists_cache: Vec::new(),
@@ -108,6 +112,9 @@ impl SmoothieWorker {
                             None => {
                                 self.session = None;
                                 self.ipc_events = None;
+                                self.local_ready = false;
+                                self.local_device_id = None;
+                                self.emit(Event::Playback(LocalPlayback::Unavailable));
                                 self.emit(Event::Error("Lost connection to smoothied".to_owned()));
                             }
                         }
@@ -124,17 +131,10 @@ impl SmoothieWorker {
 
     async fn connect_daemon(&mut self) {
         self.emit(Event::Auth(AuthStatus::Connecting));
-        let mut opts = match &self.endpoint_override {
-            Some(ep) => {
-                let mut o = ConnectOptions::new(ep.clone(), true, CLIENT_NAME);
-                o.auto_spawn = false;
-                o
-            }
-            None => ConnectOptions::new(default_endpoint(), false, CLIENT_NAME),
+        let opts = match &self.endpoint_override {
+            Some(ep) => ConnectOptions::new(ep.clone(), true, false, CLIENT_NAME),
+            None => ConnectOptions::new(default_endpoint(), false, true, CLIENT_NAME),
         };
-        if self.endpoint_override.is_some() {
-            opts.auto_spawn = false;
-        }
         match DaemonClient::connect_or_spawn(&opts).await {
             Ok(client) => {
                 let (handle, event_stream) = client.split();
@@ -179,25 +179,79 @@ impl SmoothieWorker {
         }
 
         self.emit_soloist_playback_status(&snapshot.health);
-        self.emit_playback_update(&snapshot.playback, false);
 
         if let Some(session) = self.session.clone() {
+            if snapshot.health.oauth_authenticated {
+                self.refresh_devices(&session).await;
+            }
+            self.emit_playback_update(&snapshot.playback, false);
             self.refresh_playlists(&session, 0).await;
             // `seq == 0` marks an authoritative daemon push accepted directly by `App`.
             self.refresh_queue(&session, 0).await;
+        } else {
+            self.emit_playback_update(&snapshot.playback, false);
         }
     }
 
-    fn emit_soloist_playback_status(&self, health: &HealthTelemetry) {
+    fn mark_local_ready(&mut self, device_id: String) {
+        let changed =
+            !self.local_ready || self.local_device_id.as_deref() != Some(device_id.as_str());
+        self.local_ready = true;
+        self.local_device_id = Some(device_id.clone());
+        if let Some(health) = self.last_health.as_mut() {
+            health.soloist_connected = true;
+            health.soloist_device_id = Some(DeviceId::from(device_id.clone()));
+        }
+        if changed {
+            self.emit(Event::Playback(LocalPlayback::Ready { device_id }));
+        }
+    }
+
+    fn emit_soloist_playback_status(&mut self, health: &HealthTelemetry) {
         if health.soloist_connected {
             let device_id = health
                 .soloist_device_id
                 .as_ref()
                 .map(|id| id.as_str().to_owned())
                 .unwrap_or_else(|| "smoothie-local".to_owned());
-            self.emit(Event::Playback(LocalPlayback::Ready { device_id }));
+            self.mark_local_ready(device_id);
         } else {
+            self.local_ready = false;
             self.emit(Event::Playback(LocalPlayback::Connecting));
+        }
+    }
+
+    async fn probe_local_health_if_pending(&mut self, session: &DaemonHandle) {
+        if self.local_ready {
+            return;
+        }
+        if let Ok((_, ResponseData::Health(health))) =
+            session.request(ProtoCmd::GetHealthAndTelemetry).await
+        {
+            self.last_health = Some(health.clone());
+            if health.soloist_connected {
+                self.emit_soloist_playback_status(&health);
+            }
+        }
+    }
+
+    fn sync_active_device_in_cache(&mut self, active_device_id: Option<&DeviceId>) {
+        if self.last_devices.is_empty() {
+            return;
+        }
+        let active_str = active_device_id.map(DeviceId::as_str);
+        let mut changed = false;
+        for dev in &mut self.last_devices {
+            let should_be_active = active_str.is_some() && dev.id.as_deref() == active_str;
+            if dev.is_active != should_be_active {
+                dev.is_active = should_be_active;
+                changed = true;
+            }
+        }
+        if changed {
+            self.emit(Event::Api(Box::new(ApiResponse::Devices(Ok(
+                self.last_devices.clone(),
+            )))));
         }
     }
 
@@ -222,6 +276,16 @@ impl SmoothieWorker {
     async fn handle_daemon_event(&mut self, event: ProtoEvent) {
         match event {
             ProtoEvent::PlaybackChanged(pb) => {
+                if pb.is_local_active
+                    && let Some(id) = &pb.active_device_id
+                {
+                    self.mark_local_ready(id.as_str().to_owned());
+                } else if !self.local_ready
+                    && let Some(session) = self.session.clone()
+                {
+                    self.probe_local_health_if_pending(&session).await;
+                }
+                self.sync_active_device_in_cache(pb.active_device_id.as_ref());
                 self.last_playback = Some((*pb).clone());
                 self.emit_playback_update(&pb, false);
             }
@@ -238,6 +302,16 @@ impl SmoothieWorker {
                 active_context_uri,
             } => {
                 self.last_sync = state;
+                if state == SyncState::LocalActive
+                    && let Some(id) = &active_device_id
+                {
+                    self.mark_local_ready(id.as_str().to_owned());
+                } else if !self.local_ready
+                    && let Some(session) = self.session.clone()
+                {
+                    self.probe_local_health_if_pending(&session).await;
+                }
+                self.sync_active_device_in_cache(active_device_id.as_ref());
                 if let Some(mut pb) = self.last_playback.clone() {
                     pb.is_local_active = state == SyncState::LocalActive;
                     pb.active_device_id = active_device_id;
@@ -401,6 +475,12 @@ impl SmoothieWorker {
                     result: Ok(Vec::new()),
                 });
             }
+            Command::Reconnect => {
+                self.session = None;
+                self.ipc_events = None;
+                self.local_ready = false;
+                self.connect_daemon().await;
+            }
             Command::Shutdown => {}
             _ => {}
         }
@@ -500,20 +580,7 @@ impl SmoothieWorker {
                 )))));
             }
             ApiRequest::Devices => {
-                self.activity.begin();
-                let res = session.request(ProtoCmd::ListDevices).await;
-                self.activity.end();
-                let mapped = match res {
-                    Ok((_, ResponseData::Devices(devices))) => {
-                        let converted: Vec<Device> =
-                            devices.iter().map(device_info_to_device).collect();
-                        self.last_devices = converted.clone();
-                        Ok(converted)
-                    }
-                    Ok(_) => Ok(Vec::new()),
-                    Err(err) => Err(client_error_to_api_error(&err)),
-                };
-                self.emit(Event::Api(Box::new(ApiResponse::Devices(mapped))));
+                self.refresh_devices(&session).await;
             }
             ApiRequest::PlaybackState { seq } => {
                 // Serve from the daemon-pushed snapshot rather than triggering extra Web API polls.
@@ -571,44 +638,22 @@ impl SmoothieWorker {
                 offset,
                 generation,
             } => {
-                let res = session
-                    .request(ProtoCmd::GetPlaylistTracks {
-                        playlist_id: PlaylistId::from(id.clone()),
-                    })
-                    .await;
-                let result = match res {
-                    Ok((_, ResponseData::Tracks(tracks))) => {
-                        let total = tracks.len() as u32;
-                        let start = (offset as usize).min(tracks.len());
-                        let end = (start + PLAYLIST_PAGE_SIZE as usize).min(tracks.len());
-                        let items: Vec<PlaylistItem> = tracks[start..end]
-                            .iter()
-                            .map(|t| {
-                                let playable = PlayableItem::Track(track_summary_to_track(t));
-                                PlaylistItem {
-                                    added_at: None,
-                                    added_by: None,
-                                    is_local: false,
-                                    item: Some(playable.clone()),
-                                    track: Some(playable),
-                                }
-                            })
-                            .collect();
-                        let next = (end < tracks.len()).then(|| format!("local:{end}"));
-                        Ok(Page {
-                            items,
-                            total,
-                            limit: PLAYLIST_PAGE_SIZE,
-                            offset,
-                            next,
-                        })
-                    }
-                    Ok(_) => Ok(Page::default()),
-                    Err(err) => Err(client_error_to_api_error(&err)),
-                };
+                let result = self.fetch_playlist_items(&session, &id, offset).await;
                 self.emit(Event::Api(Box::new(ApiResponse::PlaylistItems {
                     id,
                     offset,
+                    generation,
+                    result,
+                })));
+            }
+            ApiRequest::PlaylistSample {
+                id,
+                offset,
+                generation,
+            } => {
+                let result = self.fetch_playlist_items(&session, &id, offset).await;
+                self.emit(Event::Api(Box::new(ApiResponse::PlaylistSample {
+                    id,
                     generation,
                     result,
                 })));
@@ -639,11 +684,12 @@ impl SmoothieWorker {
                 })));
             }
             ApiRequest::Transfer { device_id, .. } => {
-                let is_local = self
-                    .last_health
-                    .as_ref()
-                    .and_then(|h| h.soloist_device_id.as_ref())
-                    .is_some_and(|local_id| local_id.as_str() == device_id);
+                let is_local = self.local_device_id.as_deref() == Some(device_id.as_str())
+                    || self
+                        .last_health
+                        .as_ref()
+                        .and_then(|h| h.soloist_device_id.as_ref())
+                        .is_some_and(|local_id| local_id.as_str() == device_id);
                 let cmd = if is_local {
                     ProtoCmd::ClaimLocal
                 } else {
@@ -743,18 +789,10 @@ impl SmoothieWorker {
                     result,
                 })));
             }
-            ApiRequest::CreatePlaylist { name, public, .. } => {
-                let result = match session
-                    .request(ProtoCmd::QueueSaveAsPlaylist { name, public })
-                    .await
-                {
-                    Ok((_, ResponseData::PlaylistCreated(summary))) => {
-                        Ok(playlist_summary_to_playlist(&summary))
-                    }
-                    Ok(_) => Err(ApiError::Decode("unexpected daemon response".to_owned())),
-                    Err(err) => Err(client_error_to_api_error(&err)),
-                };
-                self.emit(Event::Api(Box::new(ApiResponse::PlaylistCreated(result))));
+            ApiRequest::CreatePlaylist { .. } => {
+                self.emit(Event::Api(Box::new(ApiResponse::PlaylistCreated(Err(
+                    unsupported_api_error("Creating playlists is not yet supported by smoothied"),
+                )))));
             }
             // Catalog endpoints not yet exposed by `smoothied` degrade cleanly to empty pages.
             ApiRequest::RecentlyPlayed {
@@ -881,7 +919,261 @@ impl SmoothieWorker {
                     result: Ok(Page::whole(items)),
                 })));
             }
-            _ => {}
+            ApiRequest::SetHiddenInPlaylist {
+                playlist_uri,
+                track_uri,
+                hidden,
+            } => {
+                self.emit(Event::Api(Box::new(ApiResponse::HiddenInPlaylistSet {
+                    playlist_uri,
+                    track_uri,
+                    hidden,
+                    result: Err(unsupported_api_error(
+                        "Hiding tracks is not yet supported by smoothied",
+                    )),
+                })));
+            }
+            ApiRequest::UploadPlaylistCover {
+                id,
+                request,
+                previous_urls,
+                cover,
+            } => {
+                self.emit(Event::Api(Box::new(ApiResponse::PlaylistCoverUploaded {
+                    id,
+                    request,
+                    previous_urls,
+                    cover,
+                    result: Err(unsupported_api_error(
+                        "Uploading playlist covers is not yet supported by smoothied",
+                    )),
+                })));
+            }
+            ApiRequest::UpdatePlaylist { id, .. } => {
+                self.emit(Event::Api(Box::new(ApiResponse::PlaylistUpdated {
+                    id,
+                    result: Err(unsupported_api_error(
+                        "Editing playlist metadata is not yet supported by smoothied",
+                    )),
+                })));
+            }
+            ApiRequest::CheckPlaylistDuplicates {
+                playlist_id,
+                playlist_name,
+                items,
+                position,
+            } => {
+                self.emit(Event::Api(Box::new(
+                    ApiResponse::PlaylistDuplicatesChecked {
+                        playlist_id,
+                        playlist_name,
+                        items,
+                        position,
+                        result: Ok(Vec::new()),
+                    },
+                )));
+            }
+            ApiRequest::AddToPlaylist { playlist_id, .. }
+            | ApiRequest::RemoveFromPlaylist { playlist_id, .. }
+            | ApiRequest::ReorderPlaylist { playlist_id, .. } => {
+                self.emit(Event::Api(Box::new(ApiResponse::PlaylistItemsChanged {
+                    id: playlist_id,
+                    message: String::new(),
+                    result: Err(unsupported_api_error(
+                        "Direct playlist edits are not yet wired to smoothied",
+                    )),
+                })));
+            }
+            ApiRequest::FollowPlaylist { id, follow } => {
+                self.emit(Event::Api(Box::new(ApiResponse::PlaylistFollowChanged {
+                    id,
+                    followed: follow,
+                    result: Err(unsupported_api_error(
+                        "Following playlists is not yet supported by smoothied",
+                    )),
+                })));
+            }
+            ApiRequest::SetSaved { uris, saved } => {
+                self.emit(Event::Api(Box::new(ApiResponse::SavedChanged {
+                    uris,
+                    saved,
+                    result: Err(unsupported_api_error(
+                        "Saving library items is not yet supported by smoothied",
+                    )),
+                })));
+            }
+            ApiRequest::SearchMore {
+                query,
+                kind,
+                offset,
+                serial,
+            } => {
+                self.emit(Event::Api(Box::new(ApiResponse::SearchMore {
+                    query,
+                    kind,
+                    offset,
+                    serial,
+                    result: Ok(SearchResults::default()),
+                })));
+            }
+            ApiRequest::PlaySearch { query, serial, .. } => {
+                self.emit(Event::Api(Box::new(ApiResponse::PlaySearch {
+                    query,
+                    serial,
+                    result: Ok(None),
+                })));
+            }
+            ApiRequest::Artist { id } => {
+                self.emit(Event::Api(Box::new(ApiResponse::Artist {
+                    id,
+                    result: Err(unsupported_api_error(
+                        "Artist pages are not yet supported by smoothied",
+                    )),
+                })));
+            }
+            ApiRequest::ArtistTopTracks { id, generation } => {
+                self.emit(Event::Api(Box::new(ApiResponse::ArtistTopTracks {
+                    id,
+                    generation,
+                    result: Ok(Vec::new()),
+                })));
+            }
+            ApiRequest::ArtistAlbums { id, groups, offset } => {
+                self.emit(Event::Api(Box::new(ApiResponse::ArtistAlbums {
+                    id,
+                    groups,
+                    offset,
+                    result: Ok(Page::default()),
+                })));
+            }
+            ApiRequest::RelatedArtists { id } => {
+                self.emit(Event::Api(Box::new(ApiResponse::RelatedArtists {
+                    id,
+                    result: Ok(Vec::new()),
+                })));
+            }
+            ApiRequest::Album { id } => {
+                self.emit(Event::Api(Box::new(ApiResponse::Album {
+                    id,
+                    result: Err(unsupported_api_error(
+                        "Album pages are not yet supported by smoothied",
+                    )),
+                })));
+            }
+            ApiRequest::AlbumTracks {
+                id,
+                offset,
+                generation,
+            } => {
+                self.emit(Event::Api(Box::new(ApiResponse::AlbumTracks {
+                    id,
+                    offset,
+                    generation,
+                    result: Ok(Page::default()),
+                })));
+            }
+            ApiRequest::AlbumQueueTracks {
+                offset, request, ..
+            } => {
+                self.emit(Event::Api(Box::new(ApiResponse::AlbumQueueTracks {
+                    offset,
+                    request,
+                    result: Ok(Page::default()),
+                })));
+            }
+            ApiRequest::Show { id } => {
+                self.emit(Event::Api(Box::new(ApiResponse::Show {
+                    id,
+                    result: Err(unsupported_api_error(
+                        "Podcast pages are not yet supported by smoothied",
+                    )),
+                })));
+            }
+            ApiRequest::ShowEpisodes { id, offset } => {
+                self.emit(Event::Api(Box::new(ApiResponse::ShowEpisodes {
+                    id,
+                    offset,
+                    result: Ok(Page::default()),
+                })));
+            }
+            ApiRequest::Track { id } => {
+                self.emit(Event::Api(Box::new(ApiResponse::Track {
+                    id,
+                    result: Err(unsupported_api_error(
+                        "Track detail pages are not yet supported by smoothied",
+                    )),
+                })));
+            }
+            ApiRequest::Episode { id } => {
+                self.emit(Event::Api(Box::new(ApiResponse::Episode {
+                    id,
+                    result: Err(unsupported_api_error(
+                        "Episode detail pages are not yet supported by smoothied",
+                    )),
+                })));
+            }
+        }
+    }
+
+    async fn refresh_devices(&mut self, session: &DaemonHandle) {
+        self.activity.begin();
+        let res = session.request(ProtoCmd::ListDevices).await;
+        self.activity.end();
+        let mapped = match res {
+            Ok((_, ResponseData::Devices(devices))) => {
+                if let Some(local) = devices.iter().find(|d| d.is_local) {
+                    self.mark_local_ready(local.id.as_str().to_owned());
+                }
+                let converted: Vec<Device> = devices.iter().map(device_info_to_device).collect();
+                self.last_devices = converted.clone();
+                Ok(converted)
+            }
+            Ok(_) => Ok(Vec::new()),
+            Err(err) => Err(client_error_to_api_error(&err)),
+        };
+        self.emit(Event::Api(Box::new(ApiResponse::Devices(mapped))));
+    }
+
+    async fn fetch_playlist_items(
+        &self,
+        session: &DaemonHandle,
+        id: &str,
+        offset: u32,
+    ) -> Result<Page<PlaylistItem>, ApiError> {
+        let res = session
+            .request(ProtoCmd::GetPlaylistTracks {
+                playlist_id: PlaylistId::from(id.to_owned()),
+            })
+            .await;
+        match res {
+            Ok((_, ResponseData::Tracks(tracks))) => {
+                let total = tracks.len() as u32;
+                let start = (offset as usize).min(tracks.len());
+                let end = (start + PLAYLIST_PAGE_SIZE as usize).min(tracks.len());
+                let items: Vec<PlaylistItem> = tracks[start..end]
+                    .iter()
+                    .map(|t| {
+                        let playable = PlayableItem::Track(track_summary_to_track(t));
+                        PlaylistItem {
+                            added_at: None,
+                            added_by: None,
+                            is_local: false,
+                            item: Some(playable.clone()),
+                            track: Some(playable),
+                        }
+                    })
+                    .collect();
+                let next = (end < tracks.len()).then(|| format!("local:{end}"));
+                Ok(Page {
+                    items,
+                    total,
+                    limit: PLAYLIST_PAGE_SIZE,
+                    offset,
+                    next,
+                })
+            }
+            Ok(_) => Ok(Page::default()),
+            Err(err) => Err(client_error_to_api_error(&err)),
         }
     }
 
@@ -1120,7 +1412,7 @@ pub(crate) fn device_info_to_device(info: &DeviceInfo) -> Device {
         is_active: info.is_active,
         is_restricted: info.is_restricted,
         volume_percent: info.volume_pct,
-        supports_volume: Some(!info.is_restricted),
+        supports_volume: info.supports_volume.or(Some(!info.is_restricted)),
         kind: info.device_type.clone(),
     }
 }
@@ -1198,6 +1490,11 @@ pub fn playback_state_to_remote_state(
             .iter()
             .find(|d| d.id.as_deref() == Some(id.as_str()))
             .cloned()
+            .map(|mut d| {
+                d.is_active = true;
+                d.volume_percent = Some(pb.volume_pct);
+                d
+            })
             .unwrap_or_else(|| Device {
                 id: Some(id.as_str().to_owned()),
                 name: if pb.is_local_active {
@@ -1208,7 +1505,11 @@ pub fn playback_state_to_remote_state(
                 is_active: true,
                 is_restricted: false,
                 volume_percent: Some(pb.volume_pct),
-                supports_volume: Some(true),
+                supports_volume: if pb.is_local_active {
+                    Some(true)
+                } else {
+                    None
+                },
                 kind: "Computer".to_owned(),
             })
     });
@@ -1258,6 +1559,13 @@ pub(crate) fn placeholder_user() -> User {
     }
 }
 
+fn unsupported_api_error(message: &str) -> ApiError {
+    ApiError::Status {
+        status: 501,
+        message: message.to_owned(),
+    }
+}
+
 fn client_error_to_api_error(err: &ClientError) -> ApiError {
     match err {
         ClientError::Daemon(IpcError::RateLimited { .. }) => ApiError::RateLimited,
@@ -1288,6 +1596,8 @@ pub async fn run_headless_bridge(
         last_playback: None,
         last_sync: SyncState::Detached,
         last_health: None,
+        local_ready: false,
+        local_device_id: None,
         last_queue_current: None,
         last_devices: Vec::new(),
         playlists_cache: Vec::new(),
