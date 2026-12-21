@@ -2063,9 +2063,9 @@ impl App {
     }
 
     fn remote_fresh(&self) -> Option<&RemoteSnapshot> {
-        self.remote
-            .as_ref()
-            .filter(|remote| remote.received_at.elapsed() < REMOTE_FRESH)
+        // Under smoothied's push-over-poll model, remote playback state stays
+        // authoritative until a newer daemon push updates or clears it.
+        self.remote.as_ref()
     }
 
     /// Playback on another device, playing or holding a song to resume. The
@@ -2396,11 +2396,11 @@ impl App {
                 after_poll,
                 mismatches,
             } = &mut intent.confirmation
-            && poll > *after_poll
+            && (poll == 0 || poll > *after_poll)
         {
-            if reported == Some(intent.uri.as_str()) || *mismatches > 0 {
+            if reported == Some(intent.uri.as_str()) || (poll > 0 && *mismatches > 0) {
                 settled = true;
-            } else {
+            } else if poll > 0 {
                 *after_poll = poll;
                 *mismatches += 1;
                 recheck = true;
@@ -8689,17 +8689,16 @@ impl App {
                             state,
                             received_at: Instant::now(),
                         });
-                        if let (Some(previous), Some(current)) = (
-                            previous_shuffle,
-                            self.remote
-                                .as_ref()
-                                .map(|remote| remote.state.shuffle_state),
-                        ) && previous != current
+                        if let Some(current) = self
+                            .remote
+                            .as_ref()
+                            .map(|remote| remote.state.shuffle_state)
+                            && previous_shuffle != Some(current)
                             && self
                                 .shuffle_set_at
                                 .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
                         {
-                            // Accept shuffle changes from another device.
+                            // Accept initial daemon hydration and shuffle changes from another device.
                             self.shuffle_wanted = current;
                         }
                         if let Some(context) = self
