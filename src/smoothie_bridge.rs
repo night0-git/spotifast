@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use protocol::{
-    ClientError, Command as ProtoCmd, ConnectOptions, ContextUri, DaemonClient, DaemonHandle,
-    DaemonSnapshot, DeviceId, DeviceInfo, Event as ProtoEvent, EventStream, HealthTelemetry,
-    IpcError, LibrarySyncPhase, NoticeCode, NoticeLevel, PlaybackState as ProtoPlayback,
-    PlaybackStatus, PlaylistId, PlaylistSummary, PositionAnchor, QueueSlice,
-    RepeatMode as ProtoRepeat, ResponseData, SyncState, TrackSummary, TrackUri, default_endpoint,
+    ClientError, Command as ProtoCmd, CommandEgress, ConnectOptions, ContextUri, DaemonClient,
+    DaemonHandle, DaemonSnapshot, DeviceId, DeviceInfo, Event as ProtoEvent, EventStream,
+    HealthTelemetry, IpcError, LibrarySyncPhase, NoticeCode, NoticeLevel,
+    PlaybackState as ProtoPlayback, PlaybackStatus, PlaylistId, PlaylistSummary, PositionAnchor,
+    QueueSlice, RepeatMode as ProtoRepeat, ResponseData, SyncState, TrackSummary, TrackUri,
+    default_endpoint,
 };
 use tokio::sync::mpsc;
 
@@ -179,17 +180,13 @@ impl SmoothieWorker {
         }
 
         self.emit_soloist_playback_status(&snapshot.health);
+        self.emit_playback_update(&snapshot.playback, false);
 
         if let Some(session) = self.session.clone() {
-            if snapshot.health.oauth_authenticated {
-                self.refresh_devices(&session).await;
-            }
-            self.emit_playback_update(&snapshot.playback, false);
+            // Pull local SQLite/RAM projections only; device state arrives via daemon pushes.
             self.refresh_playlists(&session, 0).await;
             // `seq == 0` marks an authoritative daemon push accepted directly by `App`.
             self.refresh_queue(&session, 0).await;
-        } else {
-            self.emit_playback_update(&snapshot.playback, false);
         }
     }
 
@@ -218,20 +215,6 @@ impl SmoothieWorker {
         } else {
             self.local_ready = false;
             self.emit(Event::Playback(LocalPlayback::Connecting));
-        }
-    }
-
-    async fn probe_local_health_if_pending(&mut self, session: &DaemonHandle) {
-        if self.local_ready {
-            return;
-        }
-        if let Ok((_, ResponseData::Health(health))) =
-            session.request(ProtoCmd::GetHealthAndTelemetry).await
-        {
-            self.last_health = Some(health.clone());
-            if health.soloist_connected {
-                self.emit_soloist_playback_status(&health);
-            }
         }
     }
 
@@ -277,15 +260,11 @@ impl SmoothieWorker {
         match event {
             ProtoEvent::PlaybackChanged(pb) => {
                 if pb.is_local_active
-                    && let Some(id) = &pb.active_device_id
+                    && let Some(id) = pb.active_device_id()
                 {
                     self.mark_local_ready(id.as_str().to_owned());
-                } else if !self.local_ready
-                    && let Some(session) = self.session.clone()
-                {
-                    self.probe_local_health_if_pending(&session).await;
                 }
-                self.sync_active_device_in_cache(pb.active_device_id.as_ref());
+                self.sync_active_device_in_cache(pb.active_device_id());
                 self.last_playback = Some((*pb).clone());
                 self.emit_playback_update(&pb, false);
             }
@@ -306,15 +285,26 @@ impl SmoothieWorker {
                     && let Some(id) = &active_device_id
                 {
                     self.mark_local_ready(id.as_str().to_owned());
-                } else if !self.local_ready
-                    && let Some(session) = self.session.clone()
-                {
-                    self.probe_local_health_if_pending(&session).await;
                 }
                 self.sync_active_device_in_cache(active_device_id.as_ref());
                 if let Some(mut pb) = self.last_playback.clone() {
                     pb.is_local_active = state == SyncState::LocalActive;
-                    pb.active_device_id = active_device_id;
+                    if pb.active_device_id() != active_device_id.as_ref() {
+                        pb.active_device = active_device_id.map(|id| DeviceInfo {
+                            id,
+                            name: String::new(),
+                            device_type: String::new(),
+                            is_active: true,
+                            is_local: state == SyncState::LocalActive,
+                            is_restricted: false,
+                            volume_pct: Some(pb.volume_pct),
+                            supports_volume: if state == SyncState::LocalActive {
+                                Some(true)
+                            } else {
+                                None
+                            },
+                        });
+                    }
                     pb.context_uri = active_context_uri;
                     self.last_playback = Some(pb.clone());
                     self.emit_playback_update(&pb, false);
@@ -334,6 +324,10 @@ impl SmoothieWorker {
                 if let Some(session) = self.session.clone() {
                     self.refresh_playlists(&session, 0).await;
                 }
+            }
+            ProtoEvent::HealthChanged(health) => {
+                self.last_health = Some(health.clone());
+                self.emit_soloist_playback_status(&health);
             }
             ProtoEvent::Notice {
                 level,
@@ -515,6 +509,26 @@ impl SmoothieWorker {
         }
     }
 
+    async fn send_request(
+        &self,
+        session: &DaemonHandle,
+        cmd: ProtoCmd,
+    ) -> Result<(u64, ResponseData), ClientError> {
+        let track_activity = match cmd.egress() {
+            CommandEgress::LocalOnly => false,
+            CommandEgress::RouteDependent => self.last_sync != SyncState::LocalActive,
+            CommandEgress::Network => true,
+        };
+        if track_activity {
+            self.activity.begin();
+        }
+        let res = session.request(cmd).await;
+        if track_activity {
+            self.activity.end();
+        }
+        res
+    }
+
     async fn handle_player_command(&mut self, cmd: PlayerCommand) {
         let Some(session) = self.ensure_session().await else {
             return;
@@ -563,7 +577,7 @@ impl SmoothieWorker {
             }
         };
 
-        if let Err(err) = session.request(proto).await {
+        if let Err(err) = self.send_request(&session, proto).await {
             self.emit(Event::Error(format!("Playback command failed: {err}")));
         }
     }
@@ -698,8 +712,8 @@ impl SmoothieWorker {
                         handoff_queue: true,
                     }
                 };
-                let result = session
-                    .request(cmd)
+                let result = self
+                    .send_request(&session, cmd)
                     .await
                     .map(|_| ())
                     .map_err(|err| client_error_to_api_error(&err));
@@ -735,8 +749,7 @@ impl SmoothieWorker {
                     }),
                 };
                 let result = if let Some(cmd) = cmd {
-                    session
-                        .request(cmd)
+                    self.send_request(&session, cmd)
                         .await
                         .map(|_| ())
                         .map_err(|err| client_error_to_api_error(&err))
@@ -746,10 +759,11 @@ impl SmoothieWorker {
                 self.emit(Event::Api(Box::new(ApiResponse::Remote { action, result })));
             }
             ApiRequest::ShufflePlay { play, .. } => {
-                let _ = session.request(ProtoCmd::SetShuffle { enabled: true }).await;
+                let _ = self
+                    .send_request(&session, ProtoCmd::SetShuffle { enabled: true })
+                    .await;
                 let result = if let Some(cmd) = play_request_to_proto(play) {
-                    session
-                        .request(cmd)
+                    self.send_request(&session, cmd)
                         .await
                         .map(|_| ())
                         .map_err(|err| client_error_to_api_error(&err))
@@ -1116,9 +1130,7 @@ impl SmoothieWorker {
     }
 
     async fn refresh_devices(&mut self, session: &DaemonHandle) {
-        self.activity.begin();
-        let res = session.request(ProtoCmd::ListDevices).await;
-        self.activity.end();
+        let res = self.send_request(session, ProtoCmd::ListDevices).await;
         let mapped = match res {
             Ok((_, ResponseData::Devices(devices))) => {
                 if let Some(local) = devices.iter().find(|d| d.is_local) {
@@ -1434,8 +1446,7 @@ pub fn playback_state_to_local_state(
             connected: true,
             username: PLACEHOLDER_USER_ID.to_owned(),
             active_client: pb
-                .active_device_id
-                .as_ref()
+                .active_device_id()
                 .map(|id| id.as_str().to_owned())
                 .unwrap_or_default(),
             error: None,
@@ -1468,8 +1479,7 @@ pub fn playback_state_to_local_state(
         connected: true,
         username: PLACEHOLDER_USER_ID.to_owned(),
         active_client: pb
-            .active_device_id
-            .as_ref()
+            .active_device_id()
             .map(|id| id.as_str().to_owned())
             .unwrap_or_default(),
         error: None,
@@ -1485,33 +1495,42 @@ pub fn playback_state_to_remote_state(
     pb: &ProtoPlayback,
     devices: &[Device],
 ) -> UiPlaybackState {
-    let active_device = pb.active_device_id.as_ref().map(|id| {
-        devices
-            .iter()
-            .find(|d| d.id.as_deref() == Some(id.as_str()))
-            .cloned()
-            .map(|mut d| {
-                d.is_active = true;
-                d.volume_percent = Some(pb.volume_pct);
-                d
-            })
-            .unwrap_or_else(|| Device {
-                id: Some(id.as_str().to_owned()),
-                name: if pb.is_local_active {
-                    "Smoothie".to_owned()
-                } else {
-                    id.as_str().to_owned()
-                },
-                is_active: true,
-                is_restricted: false,
-                volume_percent: Some(pb.volume_pct),
-                supports_volume: if pb.is_local_active {
-                    Some(true)
-                } else {
-                    None
-                },
-                kind: "Computer".to_owned(),
-            })
+    let active_device = pb.active_device.as_ref().map(|info| {
+        if !info.name.is_empty() {
+            let mut d = device_info_to_device(info);
+            d.is_active = true;
+            d.volume_percent = Some(pb.volume_pct);
+            d
+        } else {
+            devices
+                .iter()
+                .find(|d| d.id.as_deref() == Some(info.id.as_str()))
+                .cloned()
+                .map(|mut d| {
+                    d.is_active = true;
+                    d.volume_percent = Some(pb.volume_pct);
+                    d
+                })
+                .unwrap_or_else(|| Device {
+                    id: Some(info.id.as_str().to_owned()),
+                    name: if pb.is_local_active {
+                        "Smoothie".to_owned()
+                    } else {
+                        info.id.as_str().to_owned()
+                    },
+                    is_active: true,
+                    is_restricted: info.is_restricted,
+                    volume_percent: Some(pb.volume_pct),
+                    supports_volume: info.supports_volume.or_else(|| {
+                        if pb.is_local_active { Some(true) } else { None }
+                    }),
+                    kind: if info.device_type.is_empty() {
+                        "Computer".to_owned()
+                    } else {
+                        info.device_type.clone()
+                    },
+                })
+        }
     });
     let playing = pb.status == PlaybackStatus::Playing;
     let (progress_ms, _) = pb

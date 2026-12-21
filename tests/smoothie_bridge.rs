@@ -3,12 +3,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use protocol::{
-    AlbumId, AlbumRef, ArtistId, ArtistRef, ClientFrame, Command as ProtoCmd, ContextUri,
-    DaemonSnapshot, DeviceId, DeviceInfo, Endpoint, Event as ProtoEvent, HealthTelemetry,
-    IpcError, IpcListener, LibrarySyncPhase, LibrarySyncState, NoticeCode, NoticeLevel,
-    PROTOCOL_VERSION, PlaybackState, PlaybackStatus, PlaylistId, PlaylistSummary, PositionAnchor,
-    QueueEntry, QueueLayer, QueueSlice, QueueSummary, RepeatMode as ProtoRepeat, ResponseData,
-    ServerFrame, SyncState, TrackSummary, TrackUri, read_frame, write_frame,
+    AlbumId, AlbumRef, ArtistId, ArtistRef, ClientFrame, Command as ProtoCmd, CommandEgress,
+    ContextUri, DaemonSnapshot, DeviceId, DeviceInfo, Endpoint, Event as ProtoEvent,
+    HealthTelemetry, IpcError, IpcListener, LibrarySyncPhase, LibrarySyncState, NoticeCode,
+    NoticeLevel, PROTOCOL_VERSION, PlaybackState, PlaybackStatus, PlaylistId, PlaylistSummary,
+    PositionAnchor, QueueEntry, QueueLayer, QueueSlice, QueueSummary, RepeatMode as ProtoRepeat,
+    ResponseData, ServerFrame, SyncState, TrackSummary, TrackUri, read_frame, write_frame,
 };
 use spotifast::backend::{ApiRequest, ApiResponse, AuthStatus, Command, Event, LocalPlayback};
 use spotifast::player::{LoadSpec, Playback, PlayerCommand, RepeatMode};
@@ -53,7 +53,20 @@ fn synthetic_snapshot(is_local_active: bool, device_id: &str, track_name: &str) 
         playback: PlaybackState {
             status: PlaybackStatus::Playing,
             is_local_active,
-            active_device_id: Some(DeviceId::from(device_id)),
+            active_device: Some(DeviceInfo {
+                id: DeviceId::from(device_id),
+                name: if is_local_active {
+                    "Smoothie".to_owned()
+                } else {
+                    String::new()
+                },
+                device_type: "Computer".to_owned(),
+                is_active: true,
+                is_local: is_local_active,
+                is_restricted: false,
+                volume_pct: Some(50),
+                supports_volume: if is_local_active { Some(true) } else { None },
+            }),
             context_uri: Some(ContextUri::from("spotify:playlist:pl_1")),
             item: Some(track.clone()),
             position: Some(PositionAnchor {
@@ -562,6 +575,16 @@ async fn bridge_recovers_local_readiness_propagates_supports_volume_and_syncs_ac
     let mut initial_snap = synthetic_snapshot(false, "dev_phone", "Track Alpha");
     initial_snap.health.soloist_connected = false;
     initial_snap.health.soloist_device_id = None;
+    initial_snap.playback.active_device = Some(DeviceInfo {
+        id: DeviceId::from("dev_phone"),
+        name: "Synthetic Phone".to_owned(),
+        device_type: "Smartphone".to_owned(),
+        is_active: true,
+        is_local: false,
+        is_restricted: false,
+        volume_pct: Some(50),
+        supports_volume: Some(false),
+    });
     let received_cmds = Arc::new(Mutex::new(Vec::<ProtoCmd>::new()));
     let received_srv = Arc::clone(&received_cmds);
 
@@ -569,6 +592,11 @@ async fn bridge_recovers_local_readiness_propagates_supports_volume_and_syncs_ac
         let mut stream = listener.accept().await.unwrap();
         let _: ClientFrame = read_frame(&mut stream).await.unwrap().unwrap();
         let mut seq = 1u64;
+        let ready_health = HealthTelemetry {
+            soloist_connected: true,
+            soloist_device_id: Some(DeviceId::from("dev_local")),
+            ..initial_snap.health.clone()
+        };
         write_frame(
             &mut stream,
             &ServerFrame::Welcome {
@@ -576,6 +604,18 @@ async fn bridge_recovers_local_readiness_propagates_supports_volume_and_syncs_ac
                 daemon_pid: 4242,
                 seq,
                 snapshot: Box::new(initial_snap),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Push HealthChanged asynchronously when Soloist finishes attaching.
+        seq += 1;
+        write_frame(
+            &mut stream,
+            &ServerFrame::Event {
+                seq,
+                event: ProtoEvent::HealthChanged(ready_health),
             },
         )
         .await
@@ -646,14 +686,8 @@ async fn bridge_recovers_local_readiness_propagates_supports_volume_and_syncs_ac
     let (ev_tx, ev_rx) = std::sync::mpsc::channel();
     let bridge = tokio::spawn(run_headless_bridge(endpoint, cmd_rx, ev_tx));
 
-    // 1. Even though Welcome had soloist_connected=false, startup ListDevices discovers is_local
-    //    and promotes LocalPlayback to Ready with dev_local.
-    wait_event(&ev_rx, Duration::from_secs(3), |e| {
-        matches!(e, Event::Playback(LocalPlayback::Ready { device_id }) if device_id == "dev_local")
-    })
-    .await;
-
-    // 2. Startup playback state uses the hydrated phone device with supports_volume = Some(false).
+    // 1. Startup playback state uses Welcome's pushed active_device with supports_volume=Some(false)
+    //    without calling ListDevices.
     wait_event(&ev_rx, Duration::from_secs(3), |e| {
         matches!(
             e,
@@ -669,8 +703,30 @@ async fn bridge_recovers_local_readiness_propagates_supports_volume_and_syncs_ac
     })
     .await;
 
-    // 3. Transferring to dev_local routes to ClaimLocal (not TransferTo) and updates cached
-    //    devices so only dev_local is marked is_active.
+    // 2. Pushed HealthChanged promotes LocalPlayback to Ready without any client probe.
+    wait_event(&ev_rx, Duration::from_secs(3), |e| {
+        matches!(e, Event::Playback(LocalPlayback::Ready { device_id }) if device_id == "dev_local")
+    })
+    .await;
+
+    // Verify startup only issued LocalOnly commands (zero Network or RouteDependent calls).
+    {
+        let startup_cmds = received_cmds.lock().unwrap();
+        assert!(
+            startup_cmds
+                .iter()
+                .all(|c| c.egress() == CommandEgress::LocalOnly),
+            "startup should only send LocalOnly commands, got: {startup_cmds:?}"
+        );
+    }
+
+    // 3. Explicit device picker fetch populates devices, then ClaimLocal syncs active flags.
+    cmd_tx.send(Command::Api(ApiRequest::Devices)).unwrap();
+    wait_event(&ev_rx, Duration::from_secs(3), |e| {
+        matches!(e, Event::Api(resp) if matches!(resp.as_ref(), ApiResponse::Devices(Ok(d)) if d.len() == 2))
+    })
+    .await;
+
     cmd_tx
         .send(Command::Api(ApiRequest::Transfer {
             device_id: "dev_local".to_owned(),
@@ -753,7 +809,7 @@ async fn bridge_disconnect_resets_local_playback_and_reconnect_restores_session(
             )
             .await
             .unwrap();
-            for _ in 0..3 {
+            for _ in 0..2 {
                 if let Ok(Some(ClientFrame::Request { id, cmd })) =
                     read_frame::<_, ClientFrame>(&mut stream).await
                 {
