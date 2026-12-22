@@ -2583,18 +2583,6 @@ impl App {
             });
         }
         let remote = self.remote_fresh()?;
-        // Ignore a remote snapshot for this device when the local engine has
-        // no track. The snapshot may predate a local stop.
-        if self.local_device_id.is_some()
-            && remote
-                .state
-                .device
-                .as_ref()
-                .and_then(|device| device.id.as_deref())
-                == self.local_device_id.as_deref()
-        {
-            return None;
-        }
         let item = remote.state.item.as_ref()?;
         let device = remote.state.device.as_ref();
         let playing = match self.optimistic_playing {
