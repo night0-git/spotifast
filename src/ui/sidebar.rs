@@ -9,9 +9,8 @@ use crate::model::{Action, Dialog, DragEntry, DragTrack, Loadable, Page};
 use crate::settings::{LIKED_SONGS_KEY, LibraryShelf as Filter, LibrarySort};
 use crate::theme::{self, Icon, Palette};
 
-/// Temporarily hides catalog shelves (`Home`, `Albums`, `Artists`, `Podcasts`) until
-/// backed by `daemon::utilities`.
-const SHOW_VANILLA_CATALOG: bool = false;
+/// Shows catalog shelves (`Home`, `Albums`, `Artists`, `Podcasts`) backed by `daemon::extras`.
+const SHOW_VANILLA_CATALOG: bool = true;
 
 const DEFAULT_ROW_HEIGHT: f32 = 60.0;
 const COMPACT_ROW_HEIGHT: f32 = 32.0;

@@ -1111,7 +1111,7 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
                 .collect(),
         });
     }
-    const SHOW_LYRICS_BUTTON: bool = false;
+    const SHOW_LYRICS_BUTTON: bool = true;
     const SHOW_FRIENDS_BUTTON: bool = false;
     if SHOW_LYRICS_BUTTON
         && theme::icon_button(
