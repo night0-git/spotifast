@@ -74,6 +74,15 @@ impl Emitter {
     }
 }
 
+enum WorkerInternal {
+    DevicesLoaded {
+        devices: Vec<Device>,
+        local_device_id: Option<String>,
+    },
+    PlaylistsLoaded(Vec<Playlist>),
+    SnapshotLoaded(Box<DaemonSnapshot>),
+}
+
 pub(crate) struct SmoothieWorker {
     dirs: AppDirs,
     activity: Arc<NetActivity>,
@@ -82,6 +91,8 @@ pub(crate) struct SmoothieWorker {
     endpoint_override: Option<protocol::Endpoint>,
     session: Option<DaemonHandle>,
     ipc_events: Option<EventStream>,
+    internal_tx: mpsc::UnboundedSender<WorkerInternal>,
+    internal_rx: mpsc::UnboundedReceiver<WorkerInternal>,
     last_playback: Option<ProtoPlayback>,
     last_sync: SyncState,
     last_health: Option<HealthTelemetry>,
@@ -91,6 +102,7 @@ pub(crate) struct SmoothieWorker {
     last_queue_current: Option<TrackSummary>,
     last_devices: Vec<Device>,
     playlists_cache: Vec<Playlist>,
+    playlists_loaded: bool,
     track_seq: u64,
     seek_seq: u64,
     last_track_uri: Option<String>,
@@ -105,6 +117,7 @@ impl SmoothieWorker {
         event_tx: std::sync::mpsc::Sender<Event>,
         waker: Waker,
     ) -> Self {
+        let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         Self {
             dirs,
             activity,
@@ -113,6 +126,8 @@ impl SmoothieWorker {
             endpoint_override: None,
             session: None,
             ipc_events: None,
+            internal_tx,
+            internal_rx,
             last_playback: None,
             last_sync: SyncState::Detached,
             last_health: None,
@@ -122,6 +137,7 @@ impl SmoothieWorker {
             last_queue_current: None,
             last_devices: Vec::new(),
             playlists_cache: Vec::new(),
+            playlists_loaded: false,
             track_seq: 0,
             seek_seq: 0,
             last_track_uri: None,
@@ -174,15 +190,50 @@ impl SmoothieWorker {
                             }
                         }
                     }
+                    internal = self.internal_rx.recv() => {
+                        if let Some(msg) = internal {
+                            self.handle_internal(msg).await;
+                        }
+                    }
                 }
             } else {
-                match command_rx.recv().await {
-                    Some(Command::Shutdown) | None => {
-                        self.shutdown_daemon_if_owned().await;
-                        break;
+                tokio::select! {
+                    cmd = command_rx.recv() => {
+                        match cmd {
+                            Some(Command::Shutdown) | None => {
+                                self.shutdown_daemon_if_owned().await;
+                                break;
+                            }
+                            Some(cmd) => self.handle_command(cmd).await,
+                        }
                     }
-                    Some(cmd) => self.handle_command(cmd).await,
+                    internal = self.internal_rx.recv() => {
+                        if let Some(msg) = internal {
+                            self.handle_internal(msg).await;
+                        }
+                    }
                 }
+            }
+        }
+    }
+
+    async fn handle_internal(&mut self, msg: WorkerInternal) {
+        match msg {
+            WorkerInternal::DevicesLoaded {
+                devices,
+                local_device_id,
+            } => {
+                if let Some(id) = local_device_id {
+                    self.mark_local_ready(id);
+                }
+                self.last_devices = devices;
+            }
+            WorkerInternal::PlaylistsLoaded(playlists) => {
+                self.playlists_cache = playlists;
+                self.playlists_loaded = true;
+            }
+            WorkerInternal::SnapshotLoaded(snap) => {
+                self.apply_snapshot(*snap).await;
             }
         }
     }
@@ -262,9 +313,9 @@ impl SmoothieWorker {
 
         if let Some(session) = self.session.clone() {
             // Pull local SQLite/RAM projections only; device state arrives via daemon pushes.
-            self.refresh_playlists(&session, 0).await;
+            self.spawn_refresh_playlists(session.clone(), 0);
             // `seq == 0` marks an authoritative daemon push accepted directly by `App`.
-            self.refresh_queue(&session, 0).await;
+            self.spawn_refresh_queue(session, 0);
         }
     }
 
@@ -391,7 +442,7 @@ impl SmoothieWorker {
             ProtoEvent::QueueChanged(summary) => {
                 self.last_queue_current = summary.current;
                 if let Some(session) = self.session.clone() {
-                    self.refresh_queue(&session, 0).await;
+                    self.spawn_refresh_queue(session, 0);
                 }
             }
             ProtoEvent::LibrarySyncProgress(state) => {
@@ -400,7 +451,7 @@ impl SmoothieWorker {
             }
             ProtoEvent::PlaylistsUpdated { .. } => {
                 if let Some(session) = self.session.clone() {
-                    self.refresh_playlists(&session, 0).await;
+                    self.spawn_refresh_playlists(session, 0);
                 }
             }
             ProtoEvent::HealthChanged(health) => {
@@ -424,11 +475,15 @@ impl SmoothieWorker {
                 ..
             } => {
                 if code == NoticeCode::ClientResyncRequired {
-                    if let Some(session) = self.session.clone()
-                        && let Ok((_, ResponseData::Snapshot(snap))) =
-                            session.request(ProtoCmd::GetSnapshot).await
-                    {
-                        self.apply_snapshot(*snap).await;
+                    if let Some(session) = self.session.clone() {
+                        let internal_tx = self.internal_tx.clone();
+                        tokio::spawn(async move {
+                            if let Ok((_, ResponseData::Snapshot(snap))) =
+                                session.request(ProtoCmd::GetSnapshot).await
+                            {
+                                let _ = internal_tx.send(WorkerInternal::SnapshotLoaded(snap));
+                            }
+                        });
                     }
                     return;
                 }
@@ -626,11 +681,69 @@ impl SmoothieWorker {
                     result: Ok(Vec::new()),
                 });
             }
+            Command::RestartEngine(config) => {
+                if let Some(session) = self.ensure_session().await {
+                    let emitter = self.emitter();
+                    let local_active = self.last_sync == SyncState::LocalActive;
+                    tokio::spawn(async move {
+                        let current = match emitter
+                            .request(&session, ProtoCmd::GetPlaybackSettings, local_active)
+                            .await
+                        {
+                            Ok((_, ResponseData::PlaybackSettings(s))) => s,
+                            _ => protocol::PlaybackSettings::default(),
+                        };
+                        let quality = match config.bitrate_kbps {
+                            96 => AudioQuality::Normal,
+                            160 => AudioQuality::High,
+                            320 => AudioQuality::VeryHigh,
+                            _ => current.quality,
+                        };
+                        let cache_size_mb = config
+                            .audio_cache_limit
+                            .map(|bytes| (bytes / (1024 * 1024)).clamp(64, u32::MAX as u64) as u32)
+                            .unwrap_or(current.cache_size_mb);
+                        let updated = protocol::PlaybackSettings {
+                            quality,
+                            normalize: config.normalisation,
+                            audio_device: config.audio_device,
+                            initial_volume: u16_volume_to_pct(config.initial_volume),
+                            cache_size_mb,
+                        };
+                        let _ = emitter
+                            .request(
+                                &session,
+                                ProtoCmd::SetPlaybackSettings { settings: updated },
+                                local_active,
+                            )
+                            .await;
+                        let _ = emitter
+                            .request(&session, ProtoCmd::ReconcileNow, local_active)
+                            .await;
+                    });
+                }
+            }
             Command::Reconnect => {
                 self.session = None;
                 self.ipc_events = None;
                 self.local_ready = false;
                 self.connect_daemon().await;
+                if let Some(session) = self.session.clone() {
+                    let emitter = self.emitter();
+                    let local_active = self.last_sync == SyncState::LocalActive;
+                    tokio::spawn(async move {
+                        let _ = emitter
+                            .request(&session, ProtoCmd::ReconcileNow, local_active)
+                            .await;
+                        let _ = emitter
+                            .request(
+                                &session,
+                                ProtoCmd::TriggerLibrarySync { force_full: false },
+                                local_active,
+                            )
+                            .await;
+                    });
+                }
             }
             Command::Shutdown => {}
             _ => {}
@@ -641,51 +754,35 @@ impl SmoothieWorker {
         let Some(session) = self.ensure_session().await else {
             return;
         };
-        match session
-            .request(ProtoCmd::StartOAuthLogin {
-                client_id,
-                redirect_uri: None,
-            })
-            .await
-        {
-            Ok((_, ResponseData::OAuthUrl { url })) => {
-                if self.endpoint_override.is_none() {
-                    let _ = open::that(&url);
+        let emitter = self.emitter();
+        let open_browser = self.endpoint_override.is_none();
+        tokio::spawn(async move {
+            match session
+                .request(ProtoCmd::StartOAuthLogin {
+                    client_id,
+                    redirect_uri: None,
+                })
+                .await
+            {
+                Ok((_, ResponseData::OAuthUrl { url })) => {
+                    if open_browser {
+                        let _ = open::that(&url);
+                    }
+                    emitter.emit(Event::Auth(AuthStatus::WaitingForBrowser { url }));
                 }
-                self.emit(Event::Auth(AuthStatus::WaitingForBrowser { url }));
+                Ok(_) => {
+                    emitter.emit(Event::Auth(AuthStatus::Connected {
+                        username: PLACEHOLDER_USER_ID.to_owned(),
+                    }));
+                    emitter.emit(Event::Api(Box::new(ApiResponse::Me(Ok(
+                        placeholder_user(),
+                    )))));
+                }
+                Err(err) => {
+                    emitter.emit(Event::Auth(AuthStatus::Failed(err.to_string())));
+                }
             }
-            Ok(_) => {
-                self.emit(Event::Auth(AuthStatus::Connected {
-                    username: PLACEHOLDER_USER_ID.to_owned(),
-                }));
-                self.emit(Event::Api(Box::new(ApiResponse::Me(Ok(
-                    placeholder_user(),
-                )))));
-            }
-            Err(err) => {
-                self.emit(Event::Auth(AuthStatus::Failed(err.to_string())));
-            }
-        }
-    }
-
-    async fn send_request(
-        &self,
-        session: &DaemonHandle,
-        cmd: ProtoCmd,
-    ) -> Result<(u64, ResponseData), ClientError> {
-        let track_activity = match cmd.egress() {
-            CommandEgress::LocalOnly => false,
-            CommandEgress::RouteDependent => self.last_sync != SyncState::LocalActive,
-            CommandEgress::Network => true,
-        };
-        if track_activity {
-            self.activity.begin();
-        }
-        let res = session.request(cmd).await;
-        if track_activity {
-            self.activity.end();
-        }
-        res
+        });
     }
 
     async fn handle_player_command(&mut self, cmd: PlayerCommand) {
@@ -740,9 +837,13 @@ impl SmoothieWorker {
             }
         };
 
-        if let Err(err) = self.send_request(&session, proto).await {
-            self.emit(Event::Error(format!("Playback command failed: {err}")));
-        }
+        let emitter = self.emitter();
+        let local_active = self.last_sync == SyncState::LocalActive;
+        tokio::spawn(async move {
+            if let Err(err) = emitter.request(&session, proto, local_active).await {
+                emitter.emit(Event::Error(format!("Playback command failed: {err}")));
+            }
+        });
     }
 
     async fn handle_api_request(&mut self, req: ApiRequest) {
@@ -782,7 +883,7 @@ impl SmoothieWorker {
                 }
             }
             ApiRequest::Devices => {
-                self.refresh_devices(&session).await;
+                self.spawn_refresh_devices(session);
             }
             ApiRequest::PlaybackState { seq } => {
                 // Serve from the daemon-pushed snapshot rather than triggering extra Web API polls.
@@ -797,11 +898,22 @@ impl SmoothieWorker {
             }
             ApiRequest::Queue { seq } => {
                 self.queue_seq = seq;
-                self.refresh_queue(&session, seq).await;
+                self.spawn_refresh_queue(session, seq);
             }
             ApiRequest::MyPlaylists { offset, generation } => {
                 if offset == 0 {
-                    self.refresh_playlists(&session, generation).await;
+                    self.spawn_refresh_playlists(session.clone(), generation);
+                    if self.playlists_loaded {
+                        tokio::spawn(async move {
+                            let _ = emitter
+                                .request(
+                                    &session,
+                                    ProtoCmd::TriggerLibrarySync { force_full: false },
+                                    local_active,
+                                )
+                                .await;
+                        });
+                    }
                 } else {
                     self.emit(Event::Api(Box::new(ApiResponse::MyPlaylists {
                         offset,
@@ -817,9 +929,6 @@ impl SmoothieWorker {
                 }
             }
             ApiRequest::Playlist { id, generation } => {
-                if self.playlists_cache.is_empty() {
-                    self.refresh_playlists(&session, generation).await;
-                }
                 if let Some(local) = self.playlists_cache.iter().find(|p| p.id == id).cloned() {
                     self.emit(Event::Api(Box::new(ApiResponse::Playlist {
                         id,
@@ -827,7 +936,24 @@ impl SmoothieWorker {
                         result: Ok(local),
                     })));
                 } else {
+                    let internal_tx = self.internal_tx.clone();
                     tokio::spawn(async move {
+                        if let Ok((_, ResponseData::Playlists(list))) =
+                            session.request(ProtoCmd::ListPlaylists).await
+                        {
+                            let converted: Vec<Playlist> =
+                                list.iter().map(playlist_summary_to_playlist).collect();
+                            let found = converted.iter().find(|p| p.id == id).cloned();
+                            let _ = internal_tx.send(WorkerInternal::PlaylistsLoaded(converted));
+                            if let Some(local) = found {
+                                emitter.emit(Event::Api(Box::new(ApiResponse::Playlist {
+                                    id,
+                                    generation,
+                                    result: Ok(local),
+                                })));
+                                return;
+                            }
+                        }
                         let res = emitter
                             .request(
                                 &session,
@@ -862,13 +988,15 @@ impl SmoothieWorker {
             } => {
                 let in_local = self.playlists_cache.iter().any(|p| p.id == id);
                 if in_local {
-                    let result = self.fetch_playlist_items(&session, &id, offset).await;
-                    self.emit(Event::Api(Box::new(ApiResponse::PlaylistItems {
-                        id,
-                        offset,
-                        generation,
-                        result,
-                    })));
+                    tokio::spawn(async move {
+                        let result = fetch_playlist_items(&session, &id, offset).await;
+                        emitter.emit(Event::Api(Box::new(ApiResponse::PlaylistItems {
+                            id,
+                            offset,
+                            generation,
+                            result,
+                        })));
+                    });
                 } else {
                     tokio::spawn(async move {
                         let res = emitter
@@ -901,12 +1029,14 @@ impl SmoothieWorker {
                 offset,
                 generation,
             } => {
-                let result = self.fetch_playlist_items(&session, &id, offset).await;
-                self.emit(Event::Api(Box::new(ApiResponse::PlaylistSample {
-                    id,
-                    generation,
-                    result,
-                })));
+                tokio::spawn(async move {
+                    let result = fetch_playlist_items(&session, &id, offset).await;
+                    emitter.emit(Event::Api(Box::new(ApiResponse::PlaylistSample {
+                        id,
+                        generation,
+                        result,
+                    })));
+                });
             }
             ApiRequest::Search { query, serial } | ApiRequest::SearchCatalogue { query, serial } => {
                 tokio::spawn(async move {
@@ -969,15 +1099,17 @@ impl SmoothieWorker {
                         handoff_queue: true,
                     }
                 };
-                let result = self
-                    .send_request(&session, cmd)
-                    .await
-                    .map(|_| ())
-                    .map_err(|err| client_error_to_api_error(&err));
-                self.emit(Event::Api(Box::new(ApiResponse::Transferred {
-                    device_id,
-                    result,
-                })));
+                tokio::spawn(async move {
+                    let result = emitter
+                        .request(&session, cmd, local_active)
+                        .await
+                        .map(|_| ())
+                        .map_err(|err| client_error_to_api_error(&err));
+                    emitter.emit(Event::Api(Box::new(ApiResponse::Transferred {
+                        device_id,
+                        result,
+                    })));
+                });
             }
             ApiRequest::Remote {
                 action,
@@ -1005,60 +1137,71 @@ impl SmoothieWorker {
                         mode: repeat_to_protocol(RepeatMode::from_api(&repeat)),
                     }),
                 };
-                let result = if let Some(cmd) = cmd {
-                    self.send_request(&session, cmd)
-                        .await
-                        .map(|_| ())
-                        .map_err(|err| client_error_to_api_error(&err))
-                } else {
-                    Ok(())
-                };
-                self.emit(Event::Api(Box::new(ApiResponse::Remote { action, result })));
+                tokio::spawn(async move {
+                    let result = if let Some(cmd) = cmd {
+                        emitter
+                            .request(&session, cmd, local_active)
+                            .await
+                            .map(|_| ())
+                            .map_err(|err| client_error_to_api_error(&err))
+                    } else {
+                        Ok(())
+                    };
+                    emitter.emit(Event::Api(Box::new(ApiResponse::Remote { action, result })));
+                });
             }
             ApiRequest::ShufflePlay { play, .. } => {
-                let _ = self
-                    .send_request(&session, ProtoCmd::SetShuffle { enabled: true })
-                    .await;
-                let result = if let Some(cmd) = play_request_to_proto(play) {
-                    self.send_request(&session, cmd)
-                        .await
-                        .map(|_| ())
-                        .map_err(|err| client_error_to_api_error(&err))
-                } else {
-                    Ok(())
-                };
-                self.emit(Event::Api(Box::new(ApiResponse::Remote {
-                    action: RemoteAction::Play,
-                    result,
-                })));
+                let play_cmd = play_request_to_proto(play);
+                tokio::spawn(async move {
+                    let _ = emitter
+                        .request(&session, ProtoCmd::SetShuffle { enabled: true }, local_active)
+                        .await;
+                    let result = if let Some(cmd) = play_cmd {
+                        emitter
+                            .request(&session, cmd, local_active)
+                            .await
+                            .map(|_| ())
+                            .map_err(|err| client_error_to_api_error(&err))
+                    } else {
+                        Ok(())
+                    };
+                    emitter.emit(Event::Api(Box::new(ApiResponse::Remote {
+                        action: RemoteAction::Play,
+                        result,
+                    })));
+                });
             }
             ApiRequest::AddToQueue { uri, label, .. } => {
-                let result = session
-                    .request(ProtoCmd::QueueAppend {
-                        uris: vec![TrackUri::from(uri)],
-                    })
-                    .await
-                    .map(|_| ())
-                    .map_err(|err| client_error_to_api_error(&err));
-                self.emit(Event::Api(Box::new(ApiResponse::QueueAdded {
-                    label,
-                    result,
-                })));
+                tokio::spawn(async move {
+                    let result = session
+                        .request(ProtoCmd::QueueAppend {
+                            uris: vec![TrackUri::from(uri)],
+                        })
+                        .await
+                        .map(|_| ())
+                        .map_err(|err| client_error_to_api_error(&err));
+                    emitter.emit(Event::Api(Box::new(ApiResponse::QueueAdded {
+                        label,
+                        result,
+                    })));
+                });
             }
             ApiRequest::AddManyToQueue { request, uris, .. } => {
                 let added = uris.len();
-                let result = session
-                    .request(ProtoCmd::QueueAppend {
-                        uris: uris.into_iter().map(TrackUri::from).collect(),
-                    })
-                    .await
-                    .map(|_| ())
-                    .map_err(|err| client_error_to_api_error(&err));
-                self.emit(Event::Api(Box::new(ApiResponse::QueueBatchAdded {
-                    request,
-                    added,
-                    result,
-                })));
+                tokio::spawn(async move {
+                    let result = session
+                        .request(ProtoCmd::QueueAppend {
+                            uris: uris.into_iter().map(TrackUri::from).collect(),
+                        })
+                        .await
+                        .map(|_| ())
+                        .map_err(|err| client_error_to_api_error(&err));
+                    emitter.emit(Event::Api(Box::new(ApiResponse::QueueBatchAdded {
+                        request,
+                        added,
+                        result,
+                    })));
+                });
             }
             ApiRequest::CreatePlaylist { .. } => {
                 self.emit(Event::Api(Box::new(ApiResponse::PlaylistCreated(Err(
@@ -1711,104 +1854,122 @@ impl SmoothieWorker {
         }
     }
 
-    async fn refresh_devices(&mut self, session: &DaemonHandle) {
-        let res = self.send_request(session, ProtoCmd::ListDevices).await;
-        let mapped = match res {
-            Ok((_, ResponseData::Devices(devices))) => {
-                if let Some(local) = devices.iter().find(|d| d.is_local) {
-                    self.mark_local_ready(local.id.as_str().to_owned());
+    fn spawn_refresh_devices(&self, session: DaemonHandle) {
+        let emitter = self.emitter();
+        let internal_tx = self.internal_tx.clone();
+        let local_active = self.last_sync == SyncState::LocalActive;
+        tokio::spawn(async move {
+            let res = emitter
+                .request(&session, ProtoCmd::ListDevices, local_active)
+                .await;
+            let mapped = match res {
+                Ok((_, ResponseData::Devices(devices))) => {
+                    let local_device_id = devices
+                        .iter()
+                        .find(|d| d.is_local)
+                        .map(|d| d.id.as_str().to_owned());
+                    let converted: Vec<Device> =
+                        devices.iter().map(device_info_to_device).collect();
+                    let _ = internal_tx.send(WorkerInternal::DevicesLoaded {
+                        devices: converted.clone(),
+                        local_device_id,
+                    });
+                    Ok(converted)
                 }
-                let converted: Vec<Device> = devices.iter().map(device_info_to_device).collect();
-                self.last_devices = converted.clone();
-                Ok(converted)
-            }
-            Ok(_) => Ok(Vec::new()),
-            Err(err) => Err(client_error_to_api_error(&err)),
-        };
-        self.emit(Event::Api(Box::new(ApiResponse::Devices(mapped))));
+                Ok(_) => Ok(Vec::new()),
+                Err(err) => Err(client_error_to_api_error(&err)),
+            };
+            emitter.emit(Event::Api(Box::new(ApiResponse::Devices(mapped))));
+        });
     }
 
-    async fn fetch_playlist_items(
-        &self,
-        session: &DaemonHandle,
-        id: &str,
-        offset: u32,
-    ) -> Result<Page<PlaylistItem>, ApiError> {
-        let res = session
-            .request(ProtoCmd::GetPlaylistTracks {
-                playlist_id: PlaylistId::from(id.to_owned()),
-            })
-            .await;
-        match res {
-            Ok((_, ResponseData::Tracks(tracks))) => {
-                let total = tracks.len() as u32;
-                let start = (offset as usize).min(tracks.len());
-                let end = (start + PLAYLIST_PAGE_SIZE as usize).min(tracks.len());
-                let items: Vec<PlaylistItem> = tracks[start..end]
-                    .iter()
-                    .map(|t| {
-                        let playable = PlayableItem::Track(track_summary_to_track(t));
-                        PlaylistItem {
-                            added_at: None,
-                            added_by: None,
-                            is_local: false,
-                            item: Some(playable.clone()),
-                            track: Some(playable),
-                        }
-                    })
-                    .collect();
-                let next = (end < tracks.len()).then(|| format!("local:{end}"));
-                Ok(Page {
-                    items,
-                    total,
-                    limit: PLAYLIST_PAGE_SIZE,
-                    offset,
-                    next,
-                })
-            }
-            Ok(_) => Ok(Page::default()),
-            Err(err) => Err(client_error_to_api_error(&err)),
-        }
-    }
-
-    async fn refresh_playlists(&mut self, session: &DaemonHandle, generation: u64) {
-        let res = session.request(ProtoCmd::ListPlaylists).await;
-        let result = match res {
-            Ok((_, ResponseData::Playlists(list))) => {
-                let converted: Vec<Playlist> =
-                    list.iter().map(playlist_summary_to_playlist).collect();
-                self.playlists_cache = converted.clone();
-                Ok(Page::whole(converted))
-            }
-            Ok(_) => Ok(Page::default()),
-            Err(err) => Err(client_error_to_api_error(&err)),
-        };
-        self.emit(Event::Api(Box::new(ApiResponse::MyPlaylists {
-            offset: 0,
-            generation,
-            result,
-        })));
-    }
-
-    async fn refresh_queue(&mut self, session: &DaemonHandle, seq: u64) {
-        let res = session
-            .request(ProtoCmd::GetQueueSlice {
+    fn spawn_refresh_playlists(&self, session: DaemonHandle, generation: u64) {
+        let emitter = self.emitter();
+        let internal_tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            let res = session.request(ProtoCmd::ListPlaylists).await;
+            let result = match res {
+                Ok((_, ResponseData::Playlists(list))) => {
+                    let converted: Vec<Playlist> =
+                        list.iter().map(playlist_summary_to_playlist).collect();
+                    let _ = internal_tx.send(WorkerInternal::PlaylistsLoaded(converted.clone()));
+                    Ok(Page::whole(converted))
+                }
+                Ok(_) => Ok(Page::default()),
+                Err(err) => Err(client_error_to_api_error(&err)),
+            };
+            emitter.emit(Event::Api(Box::new(ApiResponse::MyPlaylists {
                 offset: 0,
-                limit: QUEUE_SLICE_LIMIT,
+                generation,
+                result,
+            })));
+        });
+    }
+
+    fn spawn_refresh_queue(&self, session: DaemonHandle, seq: u64) {
+        let emitter = self.emitter();
+        let current = self
+            .last_queue_current
+            .clone()
+            .or_else(|| self.last_playback.as_ref().and_then(|p| p.item.clone()));
+        tokio::spawn(async move {
+            let res = session
+                .request(ProtoCmd::GetQueueSlice {
+                    offset: 0,
+                    limit: QUEUE_SLICE_LIMIT,
+                })
+                .await;
+            let result = match res {
+                Ok((_, ResponseData::QueueSlice(slice))) => {
+                    Ok(queue_slice_to_queue(current.as_ref(), &slice))
+                }
+                Ok(_) => Ok(Queue::default()),
+                Err(err) => Err(client_error_to_api_error(&err)),
+            };
+            emitter.emit(Event::Api(Box::new(ApiResponse::Queue { seq, result })));
+        });
+    }
+}
+
+async fn fetch_playlist_items(
+    session: &DaemonHandle,
+    id: &str,
+    offset: u32,
+) -> Result<Page<PlaylistItem>, ApiError> {
+    let res = session
+        .request(ProtoCmd::GetPlaylistTracks {
+            playlist_id: PlaylistId::from(id.to_owned()),
+        })
+        .await;
+    match res {
+        Ok((_, ResponseData::Tracks(tracks))) => {
+            let total = tracks.len() as u32;
+            let start = (offset as usize).min(tracks.len());
+            let end = (start + PLAYLIST_PAGE_SIZE as usize).min(tracks.len());
+            let items: Vec<PlaylistItem> = tracks[start..end]
+                .iter()
+                .map(|t| {
+                    let playable = PlayableItem::Track(track_summary_to_track(t));
+                    PlaylistItem {
+                        added_at: None,
+                        added_by: None,
+                        is_local: false,
+                        item: Some(playable.clone()),
+                        track: Some(playable),
+                    }
+                })
+                .collect();
+            let next = (end < tracks.len()).then(|| format!("local:{end}"));
+            Ok(Page {
+                items,
+                total,
+                limit: PLAYLIST_PAGE_SIZE,
+                offset,
+                next,
             })
-            .await;
-        let result = match res {
-            Ok((_, ResponseData::QueueSlice(slice))) => {
-                let current = self
-                    .last_queue_current
-                    .as_ref()
-                    .or_else(|| self.last_playback.as_ref().and_then(|p| p.item.as_ref()));
-                Ok(queue_slice_to_queue(current, &slice))
-            }
-            Ok(_) => Ok(Queue::default()),
-            Err(err) => Err(client_error_to_api_error(&err)),
-        };
-        self.emit(Event::Api(Box::new(ApiResponse::Queue { seq, result })));
+        }
+        Ok(_) => Ok(Page::default()),
+        Err(err) => Err(client_error_to_api_error(&err)),
     }
 }
 
@@ -1869,7 +2030,11 @@ fn now_epoch_ms() -> i64 {
 
 fn anchor_to_local_position(anchor: PositionAnchor, playing: bool) -> (u32, Option<Instant>) {
     if playing && anchor.speed > 0.0 {
-        let elapsed_ms = now_epoch_ms().saturating_sub(anchor.timestamp_ms).max(0) as u64;
+        let elapsed_ms = if anchor.timestamp_ms > 0 {
+            now_epoch_ms().saturating_sub(anchor.timestamp_ms).max(0) as u64
+        } else {
+            0
+        };
         let scaled = (elapsed_ms as f64 * f64::from(anchor.speed)) as u64;
         let current = anchor.position_ms.saturating_add(scaled).min(u32::MAX as u64) as u32;
         (current, Some(Instant::now()))
@@ -2053,7 +2218,7 @@ pub fn playback_state_to_local_state(
     let (position_ms, position_at) = pb
         .position
         .map(|anchor| anchor_to_local_position(anchor, playing))
-        .unwrap_or((0, None));
+        .unwrap_or_else(|| (0, playing.then(Instant::now)));
     LocalState {
         playback,
         track: pb.item.as_ref().map(track_summary_to_local_track),
@@ -2379,6 +2544,7 @@ pub async fn run_headless_bridge(
     command_rx: mpsc::UnboundedReceiver<Command>,
     event_tx: std::sync::mpsc::Sender<Event>,
 ) {
+    let (internal_tx, internal_rx) = mpsc::unbounded_channel();
     let mut worker = SmoothieWorker {
         dirs: AppDirs::installed(),
         activity: Arc::new(NetActivity::default()),
@@ -2387,6 +2553,8 @@ pub async fn run_headless_bridge(
         endpoint_override: Some(endpoint),
         session: None,
         ipc_events: None,
+        internal_tx,
+        internal_rx,
         last_playback: None,
         last_sync: SyncState::Detached,
         last_health: None,
@@ -2396,6 +2564,7 @@ pub async fn run_headless_bridge(
         last_queue_current: None,
         last_devices: Vec::new(),
         playlists_cache: Vec::new(),
+        playlists_loaded: false,
         track_seq: 0,
         seek_seq: 0,
         last_track_uri: None,
